@@ -42,13 +42,15 @@ for _d in (SEGMENT_DIR, AUDIO_DIR, PREVIEW_DIR, JOBS_DIR):
 
 DEFAULT_SETTINGS = {
     "voice": {"voice": "am_liam", "speed": 1.0},
-    "timing": {"lead_in": 0.15, "scene_pause": 0.3, "sentence_pause": 0.2, "end_hold": 1.0},
+    "timing": {"lead_in": 0.15, "scene_pause": 0.3, "sentence_pause": 0.2, "end_hold": 1.0,
+               "silent_scene": 3.0},       # seconds a scene with an image but no narration is shown
     "subtitles": {"enabled": True, "font": "Arial Black", "size": 84, "color": "#FFFFFF",
                   "outline_color": "#000000", "outline": 6, "shadow": 2, "bold": True,
                   "uppercase": False, "position": 26, "position_x": 50, "max_width": 84,
                   "words_per_caption": 5},
     "imagegen": {"style": "", "no_text": True, "references": [], "continuity": True},
-    "story": {"continues_from": ""},       # project file of the episode this one continues
+    "story": {"continues_from": "",        # project file of the episode this one continues
+              "world": ""},                # what the world looks like now (e.g. "a week into a zombie outbreak")
     "title": {"enabled": False, "lines": [{"text": "", "size": 90, "offset": 0}], "line_spacing": 85, "font": "Impact", "color": "#FFFFFF",
               "highlight": "#FF8A1F", "outline": 4, "outline_color": "#000000", "shadow": 2, "bold": False,
               "uppercase": True, "position_x": 50, "position_y": 5, "duration": 0},
@@ -167,8 +169,8 @@ def validate(project):
         image = scene.get("image")
         if image and not Path(image).exists():      # no image at all is fine: that scene is black
             problems.append(f"Scene {i}: image not found ({Path(image).name}). Use Replace to locate it.")
-        if not (scene.get("script") or "").strip():
-            problems.append(f"Scene {i} has no narration script.")
+        if not (scene.get("script") or "").strip() and not image:   # an image alone is a silent scene
+            problems.append(f"Scene {i} is empty: add narration or an image.")
     music = merged_settings(project)["music"]
     if music["enabled"]:
         if not music["file"]:
@@ -194,12 +196,18 @@ def narrate(project, narrator, job, progress_span=(0.0, 1.0)):
     a, b = progress_span
     for i, scene in enumerate(scenes):
         job.update(f"Narration: scene {i + 1} of {len(scenes)}", a + (b - a) * i / len(scenes))
-        audio, captions, fresh = narrator.scene(
-            scene["script"], voice, speed, float(s["timing"]["sentence_pause"]),
-            int(s["subtitles"]["words_per_caption"]), cancelled=job.cancelled)
-        if not len(audio):
-            raise RenderError(f"Scene {i + 1}: narration produced no audio. Check the script text.")
-        key = scene_audio_key(scene["script"], s)
+        script = (scene.get("script") or "").strip()
+        if script:
+            audio, captions, fresh = narrator.scene(
+                scene["script"], voice, speed, float(s["timing"]["sentence_pause"]),
+                int(s["subtitles"]["words_per_caption"]), cancelled=job.cancelled)
+            if not len(audio):
+                raise RenderError(f"Scene {i + 1}: narration produced no audio. Check the script text.")
+            key = scene_audio_key(scene["script"], s)
+        else:   # image only: silence for the chosen length, no captions
+            hold = max(0.5, float(s["timing"].get("silent_scene", 3.0)))
+            audio, captions = np.zeros(int(round(hold * SAMPLE_RATE)), dtype=np.float32), []
+            key = scene_audio_key(f"<silent {hold}>", s)
         wav = AUDIO_DIR / f"{key}.wav"
         if not wav.exists():
             sf.write(str(wav), audio, SAMPLE_RATE)

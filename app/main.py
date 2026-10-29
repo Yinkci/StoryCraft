@@ -22,7 +22,7 @@ from .config import ARTSTYLE_DIR, CONFIG, MEDIA_DIR, PROJECTS_DIR, ROOT, WORKSPA
 from .render import (AUDIO_DIR, DEFAULT_SETTINGS, MOTIONS, PREVIEW_DIR, Job, RenderError,
                      build_timeline, cache_info, cleanup_cache, clear_video_cache, merged_settings,
                      narrate, render, scene_summary, trim_segments)
-from .tts import SAMPLE_RATE, Cancelled, Narrator
+from .tts import SAMPLE_RATE, Cancelled, Cartesia, CartesiaError, ElevenLabs, Narrator
 
 STATIC = Path(__file__).resolve().parent / "static"
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -48,8 +48,13 @@ async def no_stale_static(request, call_next):
         response.headers["Cache-Control"] = "no-cache"
     return response
 def make_narrator():
-    return Narrator(CONFIG["kokoro_model"], CONFIG["kokoro_voices"], WORKSPACE / "cache" / "tts",
-                    torch_dir=CONFIG.get("kokoro_torch_dir", ""), engine=CONFIG.get("kokoro_engine", "auto"))
+    n = Narrator(CONFIG["kokoro_model"], CONFIG["kokoro_voices"], WORKSPACE / "cache" / "tts",
+                 torch_dir=CONFIG.get("kokoro_torch_dir", ""), engine=CONFIG.get("kokoro_engine", "auto"))
+    if CONFIG.get("cartesia_api_key"):       # API keys live in config.json: per PC, never shared or committed
+        n.cartesia = Cartesia(CONFIG["cartesia_api_key"])
+    if CONFIG.get("elevenlabs_api_key"):
+        n.eleven = ElevenLabs(CONFIG["elevenlabs_api_key"])
+    return n
 
 
 narrator = make_narrator()
@@ -68,8 +73,17 @@ def status():
     defaults = json.loads(json.dumps(DEFAULT_SETTINGS))
     if voices and defaults["voice"]["voice"] not in {v["id"] for v in voices}:
         defaults["voice"]["voice"] = voices[0]["id"]
+    kokoro_count = len(voices)
+    clouds = {}
+    for name, client in (("cartesia", narrator.cartesia), ("elevenlabs", narrator.eleven)):
+        clouds[name] = {"configured": bool(client), "error": None, "count": 0}
+        if client:
+            listed = client.voices()
+            clouds[name].update(error=client.error, count=len(listed))
+            voices = voices + listed
     return {"kokoro_error": narrator.check(), "kokoro_engine": narrator.engine_label,
-            "ffmpeg": CONFIG.get("ffmpeg") or None,
+            "ffmpeg": CONFIG.get("ffmpeg") or None, **clouds,
+            "kokoro_voice_count": kokoro_count,
             "voices": voices, "defaults": defaults, "motions": MOTIONS, "fonts": list_fonts(),
             "projects_dir": str(PROJECTS_DIR), "config_file": str(ROOT / "config.json"),
             "restart_needed": _code_mtime() > STARTED_CODE_MTIME}
@@ -146,24 +160,55 @@ def relink(path):
 
 
 # ---- narration -------------------------------------------------------------------------------
-def _require_kokoro():
-    problem = narrator.check()
+def _require_voice(voice):
+    """The chosen voice's engine must be ready: local Kokoro, or Cartesia with a working API key."""
+    problem = narrator.check(voice)
     if problem:
         raise HTTPException(500, problem)
+
+
+def _project_voice(project):
+    return merged_settings(project)["voice"]["voice"]
+
+
+CLOUD_VOICES = {"cartesia": ("cartesia_api_key", "cartesia", Cartesia),
+                "elevenlabs": ("elevenlabs_api_key", "eleven", ElevenLabs)}
+
+
+@app.post("/api/{provider}/key")
+def cloud_voice_key(provider: str, body: dict):
+    """Save (or remove, with an empty key) a Cartesia / ElevenLabs API key after checking that it works."""
+    if provider not in CLOUD_VOICES:
+        raise HTTPException(404, "Unknown voice service")
+    config_key, attr, cls = CLOUD_VOICES[provider]
+    key = (body.get("key") or "").strip()
+    if key:
+        trial = cls(key)
+        problem = trial.check()
+        if problem:
+            raise HTTPException(400, problem)
+        CONFIG[config_key] = key
+        setattr(narrator, attr, trial)
+    else:
+        CONFIG.pop(config_key, None)
+        setattr(narrator, attr, None)
+    config_module.save(CONFIG)
+    client = getattr(narrator, attr)
+    return {"ok": True, "count": len(client.voices()) if client else 0}
 
 
 @app.post("/api/scene_audio")
 def scene_audio(body: dict):
     """Narrate one scene (cached) so it can be played on its own."""
-    _require_kokoro()
     project, index = body["project"], int(body["index"])
+    _require_voice(_project_voice(project))
     scene = project["scenes"][index]
     if not (scene.get("script") or "").strip():
         raise HTTPException(400, "This scene has no narration script yet.")
     single = {**project, "scenes": [scene]}
     try:
         item = narrate(single, narrator, Job("scene"))[0]
-    except RenderError as e:
+    except (RenderError, CartesiaError) as e:
         raise HTTPException(400, str(e))
     tl = build_timeline(single, [item])
     return scene_summary(tl)[0]
@@ -171,11 +216,14 @@ def scene_audio(body: dict):
 
 @app.post("/api/test_voice")
 def test_voice(body: dict):
-    _require_kokoro()
     voice, speed = body.get("voice"), float(body.get("speed", 1.0))
+    _require_voice(voice)
     text = (body.get("text") or "").strip() or \
         "At 8:43 PM, the world was about to end. Unfortunately, you had absolutely no idea."
-    audio, _, _ = narrator.scene(text, voice, speed)
+    try:
+        audio, _, _ = narrator.scene(text, voice, speed)
+    except CartesiaError as e:
+        raise HTTPException(400, str(e))
     name = "test_" + hashlib.sha1(f"{voice}{speed}{text}".encode()).hexdigest()[:16] + ".wav"
     sf.write(str(AUDIO_DIR / name), audio, SAMPLE_RATE)
     return {"audio_url": f"/api/audio/{name}", "duration": round(len(audio) / SAMPLE_RATE, 2)}
@@ -196,9 +244,9 @@ def _run_job(job, project):
             scenes = project.get("scenes") or []
             if not scenes:
                 raise RenderError("Add at least one scene.")
-            empty = [str(i) for i, s in enumerate(scenes, 1) if not (s.get("script") or "").strip()]
+            empty = [str(i) for i, s in enumerate(scenes, 1) if not (s.get("script") or "").strip() and not s.get("image")]
             if empty:
-                raise RenderError("These scenes have no narration script: " + ", ".join(empty))
+                raise RenderError("These scenes are empty (no narration and no image): " + ", ".join(empty))
             tl = build_timeline(project, narrate(project, narrator, job))
             job.result = {"scenes": scene_summary(tl), "duration": round(tl["total"], 3)}
         else:
@@ -211,7 +259,7 @@ def _run_job(job, project):
         job.state = "done"
     except Cancelled:
         job.state, job.stage = "cancelled", "Cancelled"
-    except RenderError as e:
+    except (RenderError, CartesiaError) as e:
         job.state, job.error = "error", str(e)
     except Exception as e:  # unexpected: keep the details for the user instead of failing silently
         traceback.print_exc()
@@ -226,7 +274,7 @@ def start_job(body: dict):
     kind = body.get("kind")
     if kind not in ("narrate", "preview", "export"):
         raise HTTPException(400, "Unknown job")
-    _require_kokoro()
+    _require_voice(_project_voice(body["project"]))
     running = current["job"]
     if running and running.state == "running":
         raise HTTPException(409, "Another task is still running. Wait for it or cancel it.")
@@ -362,9 +410,10 @@ def save_series_style(body: dict):
     clean = {"style": str(body.get("style", ""))[:4000], "avoid": str(body.get("avoid", ""))[:2000],
              "style_images": [str(p) for p in body.get("style_images", [])][:4], "characters": [],
              "style_migrated": bool(body.get("style_migrated", True))}
-    for c in body.get("characters", [])[:8]:
+    # Generous limits: only a scene's own characters (up to 3) go into its prompt, so the list can grow.
+    for c in body.get("characters", [])[:200]:
         clean["characters"].append({"id": str(c.get("id", ""))[:40], "name": str(c.get("name", ""))[:80],
-                                    "description": str(c.get("description", ""))[:600], "main": bool(c.get("main")),
+                                    "description": str(c.get("description", ""))[:2000], "main": bool(c.get("main")),
                                     "images": [str(p) for p in c.get("images", [])][:2]})
     tmp = SERIES_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -400,10 +449,49 @@ def imagegen_status(force: bool = False):
     return {k: s[k] for k in ("ready", "version", "message")}
 
 
+REF_GRID_DIR = WORKSPACE / "cache" / "refgrids"
+
+
+def _reference_grid(paths):
+    """Several character sheets combined into one image (ChatGPT accepts only 5 reference images).
+    Cells are filled left to right, top to bottom: 2 per row for up to 4 sheets, else 3."""
+    paths = [str(p) for p in paths if p and Path(p).is_file()]
+    if len(paths) < 2:
+        return paths[0] if paths else None
+    REF_GRID_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(json.dumps([[p, Path(p).stat().st_mtime] for p in paths]).encode()).hexdigest()[:20]
+    out = REF_GRID_DIR / f"{key}.png"
+    if out.exists():
+        return str(out)
+    cols, w, h, m = (3 if len(paths) > 4 else 2), 768, 480, 8
+    args = [CONFIG["ffmpeg"], "-y", "-v", "error"]
+    for p in paths:
+        args += ["-i", p]
+    cells = "".join(f"[{k}:v]scale={w - 2 * m}:{h - 2 * m}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=white,setsar=1[c{k}];" for k in range(len(paths)))
+    layout = "|".join(f"{(k % cols) * w}_{(k // cols) * h}" for k in range(len(paths)))
+    args += ["-filter_complex", cells + "".join(f"[c{k}]" for k in range(len(paths))) +
+             f"xstack=inputs={len(paths)}:layout={layout}:fill=white[out]",
+             "-map", "[out]", "-frames:v", "1", str(out)]
+    r = subprocess.run(args, capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0 or not out.exists():
+        raise imagegen.ImageError("Could not combine the character sheets: " + (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1][:200])
+    return str(out)
+
+
+def _expand_references(refs):
+    out = []
+    for r in refs or []:
+        path = _reference_grid(r.get("grid") or []) if isinstance(r, dict) else r
+        if path:
+            out.append(path)
+    return out
+
+
 def _run_image_job(job, body):
     try:
         job.update("Starting Codex…", 0.05)
-        path = imagegen.generate(body.get("prompt", ""), bool(body.get("landscape")), body.get("references") or [],
+        path = imagegen.generate(body.get("prompt", ""), bool(body.get("landscape")), _expand_references(body.get("references")),
                                  cancelled=job.cancelled, on_progress=lambda m: job.update(m, 0.3))
         job.result = {"path": path, "name": Path(path).name}
         job.update("Done", 1.0)
@@ -606,8 +694,9 @@ def episode_context(body: dict):
             if img and not Path(img).is_file():
                 img = relink(img) or ""
             scenes.append({"script": sc.get("script") or "", "image": img})
-        chain.append({"name": _episode_name(path), "path": str(path), "scenes": scenes})
-        path = ((data.get("settings") or {}).get("story") or {}).get("continues_from") or ""
+        story = (data.get("settings") or {}).get("story") or {}
+        chain.append({"name": _episode_name(path), "path": str(path), "scenes": scenes, "world": story.get("world") or ""})
+        path = story.get("continues_from") or ""
     return {"chain": chain}
 
 

@@ -55,8 +55,8 @@ function newProject() {
 const S = () => state.project.settings;
 
 function narrationSig(scene, settings = S()) {
-  return JSON.stringify([(scene.script || "").trim(), settings.voice.voice, +settings.voice.speed,
-    +settings.timing.sentence_pause]);
+  return JSON.stringify([(scene.script || "").trim() || `<silent ${settings.timing.silent_scene ?? 3}>`, settings.voice.voice,
+    +settings.voice.speed, +settings.timing.sentence_pause]);
 }
 function renderSig(project) {
   const p = clone(project);
@@ -373,7 +373,7 @@ const BIND = [
   ["sPos", "subtitles", "position", "num"],
   ["sColor", "subtitles", "color"], ["sOutlineColor", "subtitles", "outline_color"],
   ["sBold", "subtitles", "bold", "bool"], ["sUpper", "subtitles", "uppercase", "bool"],
-  ["igNoText", "imagegen", "no_text", "bool"], ["igUsePrev", "imagegen", "continuity", "bool"],
+  ["igNoText", "imagegen", "no_text", "bool"], ["igUsePrev", "imagegen", "continuity", "bool"], ["epWorld", "story", "world"],
   ["tEnabled", "title", "enabled", "bool"], ["tFont", "title", "font"], ["tColor", "title", "color"],
   ["tHighlight", "title", "highlight"], ["tOutlineColor", "title", "outline_color"],
   ["tUpper", "title", "uppercase", "bool"], ["tBold", "title", "bold", "bool"],
@@ -390,14 +390,16 @@ const BIND = [
   ["sTransition", "transition", "type"], ["sTransDur", "transition", "duration", "num", "oTransDur", sec],
   ["sPause", "timing", "scene_pause", "num", "oPause", sec], ["sSentPause", "timing", "sentence_pause", "num", "oSentPause", sec],
   ["sLead", "timing", "lead_in", "num", "oLead", sec], ["sEnd", "timing", "end_hold", "num", "oEnd", sec],
+  ["sSilent", "timing", "silent_scene", "num", "oSilent", sec],
   ["sOutDir", "export", "output_dir"], ["sFilename", "export", "filename"],
   ["sFps", "export", "fps", "num"], ["sQuality", "export", "quality"],
 ];
 
 function settingsToUI() {
+  fillVoiceOptions(engineOf(S().voice.voice));      // the voice list must match the voice's engine before its value is set
   for (const [id, section, key, type, out, fmt] of BIND) {
     const el = $("#" + id), v = S()[section][key];
-    if (type === "bool") el.checked = !!v; else el.value = v;
+    if (type === "bool") el.checked = !!v; else el.value = v ?? "";
     if (out) $("#" + out).textContent = fmt ? fmt(v) : v;
     syncNumber(id, v);
   }
@@ -405,6 +407,7 @@ function settingsToUI() {
   renderTitleLines();
   updateFormatUI();
   updateMusicUI();
+  updateVoiceUI();
   $("#projectName").value = state.project.name || "";
 }
 
@@ -428,13 +431,78 @@ function bindSettings() {
   $("#projectName").addEventListener("input", (e) => { state.project.name = e.target.value; markDirty(); });
 }
 
+/* ---- voice engines: Kokoro (local) and the online services, each with its own voice list ---- */
+const ENGINES = {
+  kokoro: { name: "Kokoro", note: "Uses your local Kokoro install." },
+  cartesia: { name: "Cartesia", status: "cartesia", api: "cartesia", keyBox: "#cartesiaKey", state: "#cartesiaState",
+    keyHint: "sk_car_… — paste to add Cartesia voices" },
+  eleven: { name: "ElevenLabs", status: "elevenlabs", api: "elevenlabs", keyBox: "#elevenKey", state: "#elevenState",
+    keyHint: "sk_… — paste to add ElevenLabs voices" },
+};
+const engineOf = (voice) => (String(voice || "").startsWith("cartesia:") ? "cartesia" : String(voice || "").startsWith("eleven:") ? "eleven" : "kokoro");
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+
+function fillVoiceOptions(engine) {
+  $("#sEngine").value = engine;
+  const list = STATUS.voices.filter((v) => engineOf(v.id) === engine);
+  const byGroup = {};
+  list.forEach((v) => (byGroup[v.language] ||= []).push(v));
+  $("#sVoice").innerHTML = list.length ? Object.entries(byGroup).map(([group, vs]) =>
+    `<optgroup label="${esc(group.replace(/^(Cartesia|ElevenLabs) · /, ""))}">${vs.map((v) => `<option value="${v.id}">${engine === "kokoro"
+      ? `${v.label.split(" — ")[0]} (${v.id})` : `${esc(v.name)}${v.mine ? " ★" : ""}${v.detail ? ` — ${esc(v.detail)}` : ""}`}</option>`).join("")}</optgroup>`).join("")
+    : `<option value="" disabled selected>${engine === "kokoro" ? "Kokoro is not set up" : `Add your ${ENGINES[engine].name} API key below`}</option>`;
+  $("#voiceCount").textContent = list.length ? `${list.length} voices` : "";
+}
+
 function fillStaticOptions() {
-  const byLang = {};
-  STATUS.voices.forEach((v) => (byLang[v.language] ||= []).push(v));
-  $("#sVoice").innerHTML = Object.entries(byLang).map(([lang, vs]) =>
-    `<optgroup label="${lang}">${vs.map((v) => `<option value="${v.id}">${v.label.split(" — ")[0]} (${v.id})</option>`).join("")}</optgroup>`).join("");
+  let voice = "";
+  try { voice = S().voice.voice; } catch { /* no project loaded yet */ }
+  fillVoiceOptions(engineOf(voice));
+  updateVoiceUI();
   $("#sMotion").innerHTML = STATUS.motions.map((m) => `<option value="${m}">${MOTION_LABELS[m] || m}</option>`).join("");
   $("#fontList").innerHTML = STATUS.fonts.map((f) => `<option value="${f.replace(/"/g, "&quot;")}">`).join("");
+}
+
+function updateVoiceUI() {
+  const engine = $("#sEngine").value;
+  for (const box of document.querySelectorAll(".cloud-key")) box.hidden = box.dataset.engine !== engine;
+  for (const e of ["cartesia", "eleven"]) {
+    const c = STATUS[ENGINES[e].status] || {};
+    $(ENGINES[e].state).textContent = !c.configured ? "not set" : c.error ? "⚠ not working" : `connected · ${c.count} voices`;
+    $(ENGINES[e].state).title = c.error || "";
+    $(ENGINES[e].keyBox).placeholder = c.configured ? "Saved — paste a new key to replace it, or clear and Save to remove" : ENGINES[e].keyHint;
+  }
+  $("#voiceNote").textContent = engine === "kokoro" ? ENGINES.kokoro.note
+    : `${ENGINES[engine].name} voice: generated online, cached after the first time.`;
+}
+
+// Switching engine shows that engine's voices and picks its first one (your own voices are listed first).
+$("#sEngine").addEventListener("change", () => {
+  const engine = $("#sEngine").value;
+  fillVoiceOptions(engine);
+  const first = $("#sVoice").querySelector("option:not([disabled])");
+  if (first) { $("#sVoice").value = first.value; $("#sVoice").dispatchEvent(new Event("change")); }
+  updateVoiceUI();
+});
+$("#sVoice").addEventListener("change", updateVoiceUI);
+
+for (const engine of ["cartesia", "eleven"]) {
+  const { name, api: path, keyBox, status } = ENGINES[engine];
+  const btn = $(engine === "cartesia" ? "#btnCartesiaSave" : "#btnElevenSave");
+  btn.addEventListener("click", async () => {
+    const input = $(keyBox);
+    if (!input.value.trim() && !(STATUS[status] || {}).configured) { input.focus(); return; }
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/${path}/key`, { key: input.value.trim() });
+      input.value = "";
+      STATUS = await api("/api/status");
+      settingsToUI();
+      if ($("#sEngine").value !== engine) { $("#sEngine").value = engine; $("#sEngine").dispatchEvent(new Event("change")); }
+      toast(r.count ? `${name} connected — ${r.count} voices.` : `${name} key removed.`);
+    } catch (e) { showMessage(`${name} key not saved`, e.message); }
+    finally { btn.disabled = false; }
+  });
 }
 
 // Quick subtitle switch under the preview; drives the same setting as "Burn subtitles into video".
@@ -1483,6 +1551,9 @@ $("#btnEpPick").addEventListener("click", async () => {
     if (!r.path) return;
     S().story = { ...(S().story || {}), continues_from: r.path };
     markDirty(); await loadEpisodeContext();
+    // The world carries over: a new episode starts where the last one left things.
+    const world = EP.chain[0]?.world || "";
+    if (world && !(S().story.world || "").trim()) { S().story.world = world; $("#epWorld").value = world; }
     toast(`This episode continues from “${r.name}”.`);
   } catch (e) { showMessage("Can't use that episode", e.message); }
 });
@@ -1552,27 +1623,70 @@ function referencePlan(i, promptText) {
   const ok = (sc) => sc && sc.image && !state.missing.has(sc.image);
   const prev = sceneAt(i - 1), prev2 = sceneAt(i - 2);
   const continuity = IG().continuity !== false && ok(prev);
-  const chars = sceneCharacters(i, promptText).slice(0, 3).filter((c) => usable(c.images).length);
-  const free = MAX_REFS - chars.length;
+  // Who gets a reference: the main character first, then in the order this scene mentions them (so a place named in
+  // passing doesn't push out the people). Up to 3 slots for characters; in a crowded scene the 3rd slot is one grid
+  // image holding up to 6 more character sheets (ChatGPT accepts only 5 images in total).
+  const sceneText = `${promptText ?? ""} ${state.project.scenes[i]?.script || ""}`.toLowerCase();
+  const firstMention = (c) => {
+    const name = (c.name || "").toLowerCase().trim();
+    const hits = [name, ...name.split(/\s+/).map((w) => w.replace(/\W/g, "")).filter((w) => w.length > 3)]
+      .map((w) => (w ? sceneText.search(new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)) : -1)).filter((p) => p >= 0);
+    return hits.length ? Math.min(...hits) : Infinity;
+  };
+  const ranked = sceneCharacters(i, promptText).filter((c) => usable(c.images).length)
+    .map((c, n) => ({ c, key: [c.main ? 0 : 1, firstMention(c), n] }))
+    .sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2]).map((x) => x.c);
+  const chars = ranked.length > 3 ? ranked.slice(0, 2) : ranked;
+  const grouped = ranked.length > 3 ? ranked.slice(2, 8) : [];
+  const free = MAX_REFS - chars.length - (grouped.length ? 1 : 0);
   const prevCount = continuity ? (free >= 4 && ok(prev2) ? 2 : 1) : 0;
-  add(styleExamples(i, free - prevCount), "ART STYLE examples. Copy this exact drawing style — line work, character proportions, " +
-    "colors, shading and overall vibe. The new image must look like it comes from the same series.");
+  const moody = !!(S().story?.world || "").trim();   // the episode's world text sets colors and mood
+  add(styleExamples(i, free - prevCount), "ART STYLE examples. Copy ONLY their drawing style — line work, character proportions, " +
+    (moody ? "and the flat way shapes are colored and shaded (NOT their colors, brightness or cozy mood: those come from " +
+      "THE WORLD RIGHT NOW)" : "color palette and shading") +
+    " — so the new image looks like it comes from the same series. Do NOT copy their places, objects, " +
+    "weather or how clean and normal things look: where we are and what state it is in come from the story.");
   // The two previous scenes (when there's room): the place, and how each person who already appeared looks.
   // Two, because the last shot may be a close-up (a phone, a face) that doesn't show everyone.
   if (continuity) {
     const earlier = prevCount === 2 ? [prev2.image] : [];
     add([...earlier, prev.image], `the PREVIOUS SCENE${earlier.length ? "S" : ""} (${earlier.length ? `${sceneLabel(i - 2)} and ` : ""}${sceneLabel(i - 1)}). ` +
       "They may show what the main character was looking at rather than where they are. Use them for continuity of the " +
-      "place, layout and lighting, and to keep every person who already appeared looking THE SAME: same hairstyle, clothes, " +
-      "accessories and colors (unless the narration says they changed). The basic body design always comes from the ART STYLE " +
-      "examples (if an earlier image drew someone in a different style, use the series style for them). Do NOT copy their " +
-      "camera angle, distance, framing, composition or poses: this image is a completely new shot of the next moment.");
+      "place, layout and lighting, and to keep every named person who already appeared looking THE SAME: same hairstyle, clothes, " +
+      "accessories and colors (unless the narration says they changed) — BUT for anyone who also has a CHARACTER reference " +
+      "image attached, that reference always wins: if an earlier image drew them with different clothes or hair, it was a " +
+      "mistake, so correct it here instead of copying it. Unnamed people — infected, zombies, crowds, extras — " +
+      "are only the same individuals while we are still in the same place; somewhere new, draw different ones (different " +
+      "number, ages, clothes, hair, positions). If we are still in the same place, keep where it is: " +
+      "the same floor of the building and the same view through its windows (a window that looked down over rooftops from " +
+      "upstairs still does; a ground-floor window still shows the street at eye level). The basic body design comes from the ART STYLE " +
+      "examples (if an earlier image drew someone in a different style, use the series style for them) — except for anyone " +
+      "with a CHARACTER reference, whose face and hair always follow their reference. Do NOT copy their " +
+      "camera angle, distance, framing, composition or poses: this image is a completely new shot of the next moment — but a new " +
+      "camera angle only changes the framing, never where the place is or what can be seen outside it.");
   }
   // A second image per character only if slots are left over.
-  let spare = MAX_REFS - files.length - chars.length;
+  let spare = MAX_REFS - files.length - chars.length - (grouped.length ? 1 : 0);
+  if (grouped.length && files.length < MAX_REFS) {
+    const n = files.length + 1, cols = grouped.length > 4 ? 3 : 2;
+    files.push({ grid: grouped.map((c) => usable(c.images)[0]) });
+    lines.push(`Image ${n}: a GRID of character references, one character per cell, read left to right, top to bottom ` +
+      `(${cols} per row): ${grouped.map((c, k) => `cell ${k + 1} = "${(c.name || "").trim()}"${c.description ? ` (${c.description.trim()})` : ""}`).join("; ")}. ` +
+      "Draw each of them exactly like their own cell: same clothes, colors, face, eye shape and hair. Use the cells ONLY for " +
+      "how they look — never copy the grid, its layout, backgrounds, labels or poses.");
+  }
   for (const c of chars) {
     const nm = (c.name || "the main character").trim();
-    add(usable(c.images).slice(0, spare-- > 0 ? 2 : 1),`the character "${nm}"${c.description ? ` (${c.description.trim()})` : ""}. Draw ${nm} exactly like this: same design, body shape, clothes and colors.`);
+    add(usable(c.images).slice(0, spare-- > 0 ? 2 : 1),`the character "${nm}"${c.description ? ` (${c.description.trim()})` : ""}. Draw ${nm} exactly like this: same design, body shape, clothes and colors. ` +
+      `${nm}'s FACE and HAIR come from this reference, not from the generic series face: copy the exact eye shape and size ` +
+      "(e.g. tall ovals vs small dots), whether a mouth or nose is shown, the face proportions, and the hairstyle's shape, " +
+      "volume, length and bangs. Keep them recognizable even when small in a wide shot. " +
+      "Use it ONLY for how they look: never copy its layout, background, labels, poses, or the way figures stand in a row. " +
+      `${nm}'s own design wins over the general style rules: if the reference gives ${nm} an unusual feature (a huge or ` +
+      "slit mouth, sharp teeth, claws, odd eyes, a monster body), always draw it exactly as shown whenever that part is " +
+      "visible — it is the character's design, not an exaggerated face or gore, and must not be softened, shrunk or hidden. " +
+      `If it shows many different people (a design sheet), they are examples of what ${nm} can look like: draw a varied, ` +
+      "changing mix in that style — not the same figures, and not in the sheet's order.");
   }
   return { files, lines };
 }
@@ -1660,6 +1774,11 @@ const TIME_LOOKS = {
   afternoon: "afternoon: bright daylight",
   day: "daytime: daylight",
 };
+/* A time mentioned as a plan, worry or the past ("might spend the night outside", "don't expect me back
+   tonight", "before 5pm") doesn't say what time it is now. Judged on the clause the time is in. */
+const NOT_NOW = /\b(might|could|would|will|won't|wouldn't|shouldn't|if|possib\w*|before|until|till|in case|plan\w*|hop\w*|prepar\w*|expect\w*|through|last|spend\w*|spent|tomorrow|yesterday)\b/;
+const saysNow = (t, index) => !NOT_NOW.test(t.slice(0, index).split(/[.,;!?]/).pop());
+
 function timeOfDay(i) {
   let found = null;
   const items = [];
@@ -1667,7 +1786,7 @@ function timeOfDay(i) {
   state.project.scenes.slice(0, i + 1).forEach((sc, k) => items.push({ sc, where: `scene ${k + 1}` }));
   items.forEach(({ sc, where }) => {
     const t = (sc.script || "").toLowerCase();
-    const clock = [...t.matchAll(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/g)].pop();
+    const clock = [...t.matchAll(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/g)].filter((m) => saysNow(t, m.index)).pop();
     let label = null, said = null;
     if (clock) {
       const h = +clock[1] % 12, pm = clock[3].startsWith("p");
@@ -1675,7 +1794,7 @@ function timeOfDay(i) {
       if (pm && h >= 5 && h < 7) label = "evening";
       said = clock[0].toUpperCase().replace(/\./g, "");
     }
-    const word = [...t.matchAll(/\b(midnight|tonight|night|nighttime|evening|dusk|sunset|dawn|sunrise|morning|noon|afternoon|daylight|daytime|the next day)\b/g)].pop();
+    const word = [...t.matchAll(/\b(midnight|tonight|night|nighttime|evening|dusk|sunset|dawn|sunrise|morning|noon|afternoon|daylight|daytime|the next day)\b/g)].filter((m) => saysNow(t, m.index)).pop();
     if (word && (!clock || word.index > clock.index)) {
       const w = word[1];
       label = { midnight: "late night", tonight: "night", night: "night", nighttime: "night", evening: "evening", dusk: "evening",
@@ -1696,7 +1815,15 @@ function fullImagePrompt(i, scenePrompt) {
   const shots = sceneShots(i), shot = shots[i], prevShot = shots[i - 1];
   const parts = [`Create one illustration: scene ${i + 1} of ${total} of an animated story. The scenes form one continuous story, ` +
     "and each scene is a NEW SHOT — like the next panel of a comic or the next cut in a film — so viewers always see something new."];
-  if (ART.style) parts.push(`ART STYLE: ${ART.style}`);
+  // An episode's world text sets the mood (e.g. a horror episode): it lifts the default plain-lighting / simple-background
+  // parts of the style, while line work and character design stay locked.
+  const world = (S().story?.world || "").trim();
+  if (ART.style) parts.push(`ART STYLE: ${ART.style}` + (world ? "\nMOOD EXCEPTION: lighting, darkness, background detail " +
+    "and atmosphere come from THE WORLD RIGHT NOW below. It replaces the 'plain, even lighting', 'muted natural palette', " +
+    "'one soft shadow tone' and 'simple backgrounds' parts of this style — backgrounds should be as rich and atmospheric " +
+    "as it describes. Only if it describes darkness, night or a creepy mood: strong contrast, deep near-black shadows " +
+    "filling corners and edges, light only where a light source is. If it describes daylight, keep daylight. Still drawn " +
+    "with the same flat outlines and flat color shapes." : ""));
   if (ART.rules.length) parts.push(`EXTRA RULES (always follow):\n${ART.rules.map((r) => `- ${r}`).join("\n")}`);
   if (plan.lines.length) parts.push(`REFERENCE IMAGES (attached, in this order):\n${plan.lines.map((l) => `- ${l}`).join("\n")}`);
   if (chars.length) {
@@ -1704,10 +1831,13 @@ function fullImagePrompt(i, scenePrompt) {
       (main ? `\nThe story is told in the second person: "you" is ${(main.name || "the main character").trim()}.` : ""));
   }
   parts.push("SAME DESIGN FOR EVERYONE: every person in the image — including extras, crowds, victims and people in the " +
-    "background — is drawn with exactly the same simple character design as the style examples and character references. " +
+    "background — is drawn with exactly the same simple character design as the style examples and character references " +
+    "(characters with their own reference keep THEIR face and hair from it — the generic 'small dot eyes' face is only for " +
+    "everyone else). " +
     "Never give anyone a different, more realistic or more detailed design (no normal skin-colored realistic faces) unless " +
     "the EXTRA RULES say otherwise for them (for example zombies). People who already appeared in earlier scenes keep exactly " +
-    "the same hairstyle, clothes, accessories and colors as before (see the previous scene images and STORY SO FAR).");
+    "the same hairstyle, clothes, accessories and colors as before (see the previous scene images and STORY SO FAR) — except " +
+    "that a character's own reference image always overrides how earlier images drew them.");
   parts.push("ANATOMY: every person has exactly two arms, two hands and two legs — never an extra arm, hand or leg. Count them. " +
     "Every hand must clearly belong to one of that person's two arms. If someone holds an injured arm, their other hand " +
     "holds it, so they have no free hand left for anything else (don't also show them pushing a door or touching the counter).");
@@ -1718,20 +1848,48 @@ ${previously}`);
   if (story) parts.push(`STORY SO FAR (already shown in earlier images, for context only):\n${story}`);
   const tod = timeOfDay(i);
   if (tod) parts.push(`TIME OF DAY: ${tod.label} (${tod.said}, from ${tod.where}). Unless the narration says time has passed, ` +
-    `it is still ${tod.label}. Anything outdoors or seen through windows must look like ${TIME_LOOKS[tod.label]}.`);
+    `it is still ${tod.label}. Anything outdoors or seen through windows must look like ${TIME_LOOKS[tod.label]}` +
+    (world ? " (THE WORLD RIGHT NOW decides which lights work and how dark it is)." : "."));
+  if (world) parts.push(`THE WORLD RIGHT NOW (true for every place in this episode; it sets the mood of every image):\n${world}\nShow this in every background — ` +
+    "outdoors, through windows and open doors, and inside where it fits — always seen from where the characters are " +
+    "(from an upstairs window, looking down on it). It wins over the style examples and the previous " +
+    "scene images: if they show a cleaner or more normal world, keep their layout but change their condition to match this.");
   parts.push(`THIS SCENE (draw this moment):\n${scenePrompt.trim()}`);
   parts.push(`CAMERA SHOT: ${SHOTS[shot][1]}` + (prevShot ? ` The previous scene was a ${SHOTS[prevShot][0].toLowerCase()} shot; ` +
     "this one must look clearly different — new camera angle, distance and framing, and new poses that match the action." : ""));
-  parts.push("STYLE LOCK: the camera shot changes only the framing (angle and distance). Keep the art style, colors and lighting " +
-    "exactly as described in ART STYLE and shown in the style examples — no dramatic lighting, glow, blur or extra detail.");
+  parts.push(world
+    ? "STYLE LOCK: the camera shot changes only the framing (angle and distance). Keep the drawing style (flat shapes, clean " +
+      "outlines, simple character design) as in ART STYLE and the style examples — no painterly rendering, blur or photo " +
+      "realism. This locks how things are drawn, NOT the mood: the darkness, shadows, dim or flickering lights, mist and " +
+      "unsettling background details asked for in THE WORLD RIGHT NOW are wanted, never toned down to look plain or cozy."
+    : "STYLE LOCK: the camera shot changes only the framing (angle and distance). Keep the drawing style (line work, color " +
+      "palette and shading) exactly as described in ART STYLE and shown in the style examples — no dramatic lighting, glow, blur " +
+      "or extra detail. This locks how things are drawn, not what the places look like.");
   parts.push("WHERE EVERYONE IS: keep every character where the story puts them. If the previous image showed something the " +
     "main character was watching (for example through a window or from a distance), the main character is still where they " +
     "were watching from — not out there — unless the narration says they moved.");
   parts.push("FOCUS: make the main subject of THIS SCENE's narration the center of attention (for example the event being noticed, " +
     "or the action happening). The main character does not have to be in the middle of the frame, and may be only partly " +
     "visible or not visible at all when the shot calls for it.");
+  parts.push("NO LINEUPS (important): when two or more infected, zombies or other people appear, scatter them through the depth " +
+    "of the scene like a real moment, not a parade: one close to the camera (big in the frame), others in the middle distance " +
+    "and far away (small), at uneven gaps, some overlapping or half-hidden behind cars, walls or each other. They face and move " +
+    "in different directions and do different things (one shuffling toward the camera, one turned away, one bent over " +
+    "something, one standing still). NEVER put them side by side at the same distance, evenly spaced across the frame, all " +
+    "walking the same way — that is how the character sheet and some earlier images look, and it is a mistake: don't copy it.");
+  // Backpacks creep in from reference images and style examples. Allow one only when the story mentions it
+  // (in this scene, or earlier in this episode so a bag that was packed stays for continuity).
+  const BAG = /\b(back ?packs?|rucksacks?|knapsacks?|duffel|bags?)\b/i;
+  const bagInStory = BAG.test(`${scenePrompt} ${state.project.scenes[i]?.script || ""}`) ||
+    state.project.scenes.slice(0, i).some((s) => BAG.test(s.script || ""));
+  if (!bagInStory) parts.push("NO BAGS: nobody in this image wears or carries a backpack, bag or satchel — not the main " +
+    "character, not anyone else — even if a reference image, style example or earlier image shows one. Remove it and " +
+    "draw their back and shoulders without straps.");
   parts.push("COMPOSITION: exactly 16:9 widescreen (1672x941), not 3:2. Keep the important action inside the frame with a little margin.");
-  const never = [(ART.avoid || "").trim(), IG().no_text ? "any text, letters, captions, speech bubbles, logos or watermarks" : ""].filter(Boolean);
+  // With a world mood, drop the "avoid" items that would forbid it (dramatic lighting, light sources, rain, detailed backgrounds).
+  const avoid = (ART.avoid || "").split(",").map((s) => s.trim())
+    .filter((s) => s && !(world && /dramatic lighting|glowing light|light rays|rain|detailed rendering|detailed textures/i.test(s))).join(", ");
+  const never = [avoid, bagInStory ? "" : "backpacks or bags on anyone", IG().no_text ? "any text, letters, captions, speech bubbles, logos or watermarks" : ""].filter(Boolean);
   if (never.length) parts.push(`NEVER DRAW: ${never.join("; ")}.`);
   return parts.join("\n\n");
 }
@@ -1829,7 +1987,11 @@ function updateImagePromptPreview() {
   box.innerHTML = "";
   plan.files.forEach((p, n) => {
     const f = document.createElement("figure");
-    f.innerHTML = `<img src="${imgUrl(p)}" alt=""><figcaption>Image ${n + 1}</figcaption>`;
+    f.innerHTML = p.grid   // several character sheets sent as one grid image
+      ? `<div class="ref-grid" style="display:grid;grid-template-columns:repeat(${p.grid.length > 4 ? 3 : 2},1fr);gap:1px">${p.grid.map((g) =>
+          `<img src="${imgUrl(g)}" alt="" style="width:100%;height:auto;aspect-ratio:16/10;object-fit:cover">`).join("")}</div>
+         <figcaption>Image ${n + 1} · ${p.grid.length} characters</figcaption>`
+      : `<img src="${imgUrl(p)}" alt=""><figcaption>Image ${n + 1}</figcaption>`;
     box.appendChild(f);
   });
   $("#imgRefNote").textContent = plan.files.length
@@ -2188,7 +2350,9 @@ function showSetup(problems) {
 async function boot() {
   STATUS = await api("/api/status");
   const h = $("#health");
-  h.innerHTML = `<span class="pill ${STATUS.kokoro_error ? "bad" : "ok"}" title="${STATUS.kokoro_error || "Using your local Kokoro installation"}">${STATUS.kokoro_engine || "Kokoro"} ${STATUS.kokoro_error ? "· not ready" : `· ${STATUS.voices.length} voices`}</span>
+  h.innerHTML = `<span class="pill ${STATUS.kokoro_error ? "bad" : "ok"}" title="${STATUS.kokoro_error || "Using your local Kokoro installation"}">${STATUS.kokoro_engine || "Kokoro"} ${STATUS.kokoro_error ? "· not ready" : `· ${STATUS.kokoro_voice_count ?? STATUS.voices.length} voices`}</span>
+    ${[["cartesia", "Cartesia"], ["elevenlabs", "ElevenLabs"]].map(([k, label]) => STATUS[k]?.configured
+      ? `<span class="pill ${STATUS[k].error ? "bad" : "ok"}" title="${STATUS[k].error || `${label} online voices`}">${label}${STATUS[k].error ? " · not working" : ` · ${STATUS[k].count} voices`}</span>` : "").join("")}
     <span class="pill ${STATUS.ffmpeg ? "ok" : "bad"}" title="${STATUS.ffmpeg || "FFmpeg not found"}">FFmpeg</span>`;
   const problems = [STATUS.kokoro_error, STATUS.ffmpeg ? null : "FFmpeg was not found."].filter(Boolean);
   setInterval(async () => {
@@ -2214,6 +2378,13 @@ async function boot() {
   try { saved = JSON.parse(localStorage.getItem("storycraft.autosave") || localStorage.getItem("sidequest.autosave") || "null"); } catch { saved = null; }
   if (saved && saved.project && Array.isArray(saved.project.scenes)) {
     state.narration = saved.narration || {};
+    // No unsaved changes: re-read the file so edits made on disk show up on a plain reload.
+    if (!saved.dirty && saved.path) {
+      try {
+        const r = await api("/api/project/open", { path: saved.path });
+        if (r.project) saved.project = r.project;
+      } catch { /* file moved or unreadable — fall back to the autosaved copy */ }
+    }
     loadProject(saved.project, saved.path);
     if (saved.dirty) markDirty(); else markClean();
   } else {

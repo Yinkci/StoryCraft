@@ -216,7 +216,7 @@ def generate(prompt, landscape, references=(), cancelled=None, on_progress=None)
                                 encoding="utf-8", errors="replace", env=_env(), creationflags=NO_WINDOW)
         proc.stdin.write(instructions + "\n\n" + prompt)
         proc.stdin.close()
-        thread, limit, errors = None, False, []
+        thread, limit, errors, failure = None, False, [], ""
         reader = threading.Thread(target=lambda: errors.extend(proc.stderr.readlines()), daemon=True)
         reader.start()
         watchdog = threading.Timer(IMAGE_TIMEOUT, proc.kill)
@@ -240,8 +240,13 @@ def generate(prompt, landscape, references=(), cancelled=None, on_progress=None)
                     thread = event["thread_id"]
                     if on_progress:
                         on_progress("Generating image with ChatGPT…")
-                elif kind in ("turn.failed", "error") and LIMIT.search(json.dumps(event)):
-                    limit = True
+                elif kind in ("turn.failed", "error"):
+                    limit = limit or bool(LIMIT.search(json.dumps(event)))
+                    # Codex reports the real reason here (stderr only says "Reading prompt from stdin...").
+                    err = event.get("error")
+                    msg = err.get("message") if isinstance(err, dict) else event.get("message")
+                    if isinstance(msg, str) and msg.strip():
+                        failure = msg.strip()
             proc.wait()
         finally:
             watchdog.cancel()
@@ -250,13 +255,14 @@ def generate(prompt, landscape, references=(), cancelled=None, on_progress=None)
             raise Cancelled()
         if time.time() - started >= IMAGE_TIMEOUT - 1:
             raise ImageError("Image generation took too long and was stopped. Try again.")
-        text = "".join(errors)
+        text = "".join(errors) + "\n" + failure
         if proc.returncode != 0:
             if limit or LIMIT.search(text):
                 raise ImageError("Your ChatGPT image limit for Codex has been reached. Try again after it resets.")
             if re.search(r"not logged in|unauthoriz|authentication|401", text, re.I):
                 raise ImageError("Codex needs sign-in. Run  codex login  and choose ChatGPT.")
-            raise ImageError("Codex could not generate the image. " + (text.strip().splitlines() or [""])[-1][:200])
+            reason = failure or next((l.strip() for l in reversed(errors) if l.strip() and "reading prompt from stdin" not in l.lower()), "")
+            raise ImageError("Codex could not generate the image. " + (reason[:400] or "No reason was given; try again."))
         try:
             reply = json.loads(output.read_text(encoding="utf-8"))
         except (OSError, ValueError):

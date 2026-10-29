@@ -95,13 +95,30 @@
     <div class="settings">
       <details open>
         <summary>Voice</summary>
-        <div class="field"><label>Kokoro voice</label><select id="sVoice"></select></div>
+        <div class="field"><label>Voice engine</label>
+          <select id="sEngine">
+            <option value="kokoro">Kokoro — on this PC, free</option>
+            <option value="cartesia">Cartesia — online</option>
+            <option value="eleven">ElevenLabs — online</option>
+          </select></div>
+        <div class="field"><label>Voice <span class="hint" id="voiceCount"></span></label><select id="sVoice"></select></div>
         <div class="field"><label>Speed <output id="oSpeed"></output></label>
           <input type="range" id="sSpeed" min="0.5" max="2" step="0.05"></div>
         <div class="row">
           <button class="btn" id="btnTestVoice">▶ Test voice</button>
-          <span class="muted small">Uses your local Kokoro install.</span>
+          <span class="muted small" id="voiceNote">Uses your local Kokoro install.</span>
         </div>
+        <div class="field cloud-key" data-engine="cartesia"><label>Cartesia API key <span class="hint" id="cartesiaState"></span></label>
+          <div class="row"><input type="password" id="cartesiaKey" autocomplete="off" spellcheck="false"
+              placeholder="sk_car_… — paste to add Cartesia voices">
+            <button class="btn sm" id="btnCartesiaSave">Save</button></div>
+          <p class="muted small">Saved only on this PC (config.json). Cartesia speed range is 0.6×–1.5×; uses your Cartesia credits.</p></div>
+        <div class="field cloud-key" data-engine="eleven"><label>ElevenLabs API key <span class="hint" id="elevenState"></span></label>
+          <div class="row"><input type="password" id="elevenKey" autocomplete="off" spellcheck="false"
+              placeholder="sk_… — paste to add ElevenLabs voices">
+            <button class="btn sm" id="btnElevenSave">Save</button></div>
+          <p class="muted small">Saved only on this PC (config.json). ElevenLabs speed range is 0.7×–1.2×; uses your ElevenLabs credits.
+            The key needs the Text to Speech and Voices (read) permissions.</p></div>
       </details>
 
       <details open>
@@ -113,6 +130,10 @@
             <button class="btn sm" id="btnEpPick">Choose…</button>
             <button class="icon-btn" id="btnEpClear" title="This episode doesn't continue another one" hidden>✕</button></div>
           <p class="muted small" id="epInfo" hidden></p></div>
+        <div class="field"><label>The world right now <span class="hint">added to every scene of this episode</span></label>
+          <textarea id="epWorld" rows="3" placeholder="e.g. 3 days into a zombie outbreak: abandoned cars with open doors, trash blowing in the street, broken and boarded-up windows, no traffic, smoke in the distance"></textarea>
+          <p class="muted small">How the places look at this point in the story. It wins over the cleaner places in the style examples and earlier
+            images. A new episode copies it from the one it continues — update it as things get worse.</p></div>
         <div class="field"><label>Model <span class="hint">the ChatGPT model Codex uses for scene images</span></label>
           <select id="igModel"><option value="">Codex default</option></select></div>
         <div class="sub-group">
@@ -270,6 +291,7 @@
           <div class="field"><label>Pause between sentences <output id="oSentPause"></output></label><input type="range" id="sSentPause" min="0" max="1" step="0.05"></div>
           <div class="field"><label>Lead-in before narration <output id="oLead"></output></label><input type="range" id="sLead" min="0" max="1" step="0.05"></div>
           <div class="field"><label>Hold at the end <output id="oEnd"></output></label><input type="range" id="sEnd" min="0.2" max="4" step="0.1"></div>
+          <div class="field"><label>Image-only scene length <output id="oSilent"></output></label><input type="range" id="sSilent" min="0.5" max="8" step="0.5"></div>
         </div>
         <p class="muted small">Scene length = lead-in + measured narration + pause. Transitions always happen inside the pause, so speech is never cut.</p>
       </details>

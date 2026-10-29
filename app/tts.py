@@ -47,12 +47,272 @@ class Cancelled(Exception):
     pass
 
 
+# ---- Cartesia (cloud voices) ---------------------------------------------------------------------
+# A Cartesia voice is stored in the project as "cartesia:<voice id>", so caching, narration and
+# export treat it like any other voice. Word timestamps come from the API, like Kokoro's durations.
+CARTESIA_URL = "https://api.cartesia.ai"
+CARTESIA_VERSION = "2026-08-14"
+CARTESIA_MODEL = "sonic-3.6"
+CARTESIA_PREFIX = "cartesia:"
+CARTESIA_LANGUAGES = {"en": "English", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian",
+                      "pt": "Portuguese", "ja": "Japanese", "zh": "Chinese", "ko": "Korean", "hi": "Hindi",
+                      "nl": "Dutch", "pl": "Polish", "ru": "Russian", "sv": "Swedish", "tr": "Turkish"}
+
+
+def is_cartesia(voice):
+    return str(voice or "").startswith(CARTESIA_PREFIX)
+
+
+class CartesiaError(RuntimeError):
+    pass
+
+
+class Cartesia:
+    def __init__(self, api_key):
+        self.api_key = (api_key or "").strip()
+        self._voices = None
+        self.error = None
+
+    def _open(self, method, path, body=None, timeout=60):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(CARTESIA_URL + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": f"Bearer {self.api_key}",
+                                              "Cartesia-Version": CARTESIA_VERSION,
+                                              "Content-Type": "application/json"})
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code in (401, 403):
+                raise CartesiaError("Cartesia rejected the API key. Check it in Settings → Voice.") from None
+            if e.code == 402:
+                raise CartesiaError("Your Cartesia credits have run out.") from None
+            raise CartesiaError(f"Cartesia error {e.code}: {detail}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise CartesiaError(f"Can't reach Cartesia ({getattr(e, 'reason', e)}). Check your internet connection.") from None
+
+    def voices(self, refresh=False):
+        """All voices this key can use (up to 1000), grouped by language in the voice list."""
+        if self._voices is not None and not refresh:
+            return self._voices
+        out, after = [], None
+        try:
+            for _ in range(10):
+                query = "/voices?limit=100" + (f"&starting_after={after}" if after else "")
+                with self._open("GET", query, timeout=20) as r:
+                    page = json.loads(r.read())
+                for v in page.get("data") or []:
+                    code = (v.get("language") or "en").split("-")[0].split("_")[0]
+                    gender = {"masculine": "Male", "feminine": "Female"}.get(v.get("gender"), "")
+                    lang = CARTESIA_LANGUAGES.get(code, code.upper())
+                    out.append({"id": CARTESIA_PREFIX + v["id"], "language": f"Cartesia · {lang}",
+                                "label": f"{v.get('name') or v['id']} — Cartesia {lang}{', ' + gender if gender else ''}",
+                                "name": v.get("name") or v["id"], "lang_code": code,
+                                "mine": bool(v.get("is_owner"))})
+                after = page.get("next_page")
+                if not page.get("has_more") or not after:
+                    break
+            self.error = None
+        except CartesiaError as e:
+            self.error = str(e)
+            return []
+        out.sort(key=lambda v: (not v["mine"], v["language"] != "Cartesia · English", v["language"], v["name"].lower()))
+        self._voices = out
+        return out
+
+    def check(self):
+        if not self.api_key:
+            return "Add your Cartesia API key in Settings → Voice to use Cartesia voices."
+        self.voices()
+        return self.error
+
+    def synth(self, text, voice, speed):
+        """One sentence. Returns (audio float32 @ SAMPLE_RATE, words, starts, ends) from the API."""
+        body = {"model_id": CARTESIA_MODEL, "transcript": text, "voice": {"id": voice[len(CARTESIA_PREFIX):]},
+                "output_format": {"container": "raw", "encoding": "pcm_f32le", "sample_rate": SAMPLE_RATE},
+                "add_timestamps": True,
+                "generation_config": {"speed": round(min(1.5, max(0.6, float(speed))), 2)}}
+        code = next((v["lang_code"] for v in (self._voices or []) if v["id"] == voice), None)
+        if code in CARTESIA_LANGUAGES:
+            body["language"] = code
+        import base64
+        chunks, words, starts, ends = [], [], [], []
+        with self._open("POST", "/tts/sse", body, timeout=120) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                event = json.loads(line[5:].strip() or "{}")
+                kind = event.get("type")
+                if kind == "chunk" and event.get("data"):
+                    chunks.append(base64.b64decode(event["data"]))
+                elif kind == "timestamps":
+                    ts = event.get("word_timestamps") or {}
+                    words += ts.get("words") or []
+                    starts += ts.get("start") or []
+                    ends += ts.get("end") or []
+                elif kind == "error":
+                    raise CartesiaError(f"Cartesia: {event.get('message') or event.get('title') or 'generation failed'}")
+                elif kind == "done":
+                    break
+        audio = np.frombuffer(b"".join(chunks), dtype=np.float32).copy()
+        if not len(audio):
+            raise CartesiaError("Cartesia returned no audio for: " + text[:60])
+        return audio, words, starts, ends
+
+
+def _align_words(words, api_words, starts, ends, total):
+    """Map the API's word timings onto our own words (which keep their punctuation)."""
+    norm = lambda w: re.sub(r"[^\w']", "", w.lower())  # noqa: E731
+    if api_words and len(api_words) == len(words) and len(starts) == len(ends) == len(words):
+        return [(float(a), float(max(a, b))) for a, b in zip(starts, ends)]
+    times, j = [], 0
+    for w in words:                           # walk both lists, joining API words until they match ours
+        target, got, s = norm(w), "", None
+        while j < len(api_words) and (not target or len(got) < len(target)):
+            s = starts[j] if s is None else s
+            got += norm(api_words[j])
+            e = ends[j]
+            j += 1
+        if s is None or got != target:
+            break
+        times.append((float(s), float(max(s, e))))
+    if len(times) == len(words):
+        return times
+    weights = np.cumsum([0] + [len(w) + 1 for w in words]) / (sum(len(w) + 1 for w in words) or 1)
+    return [(float(total * weights[i]), float(total * weights[i + 1])) for i in range(len(words))]   # spread by length
+
+
 def _has_module(name):
     import importlib.util
     try:
         return importlib.util.find_spec(name) is not None
     except (ImportError, ValueError):
         return False
+
+
+# ---- ElevenLabs (cloud voices) -------------------------------------------------------------------
+# Stored as "eleven:<voice id>". The with-timestamps endpoint returns per-character times, which we
+# turn into per-word times for the subtitles.
+ELEVEN_URL = "https://api.elevenlabs.io"
+ELEVEN_MODEL = "eleven_multilingual_v2"
+ELEVEN_PREFIX = "eleven:"
+
+
+def is_eleven(voice):
+    return str(voice or "").startswith(ELEVEN_PREFIX)
+
+
+class ElevenLabs:
+    name = "ElevenLabs"
+
+    def __init__(self, api_key):
+        self.api_key = (api_key or "").strip()
+        self._voices = None
+        self.error = None
+
+    def _open(self, method, path, body=None, timeout=60):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(ELEVEN_URL + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"xi-api-key": self.api_key, "Content-Type": "application/json"})
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:400]
+            if e.code == 401:
+                if "quota" in detail.lower() or "credit" in detail.lower():
+                    raise CartesiaError("Your ElevenLabs credits have run out.") from None
+                raise CartesiaError("ElevenLabs rejected the API key (or it lacks the text-to-speech / voices "
+                                    "permission). Check it in Settings → Voice.") from None
+            try:      # ElevenLabs explains itself in {"detail": {"status": ..., "message": ...}}
+                info = json.loads(detail).get("detail")
+                reason = info.get("message") if isinstance(info, dict) else str(info or "")
+                status = info.get("status") if isinstance(info, dict) else ""
+            except (ValueError, AttributeError):
+                reason, status = detail, ""
+            if e.code == 402 and status == "paid_plan_required":
+                raise CartesiaError("This ElevenLabs voice needs a paid plan: free accounts can't use Voice Library "
+                                    "voices through the API. Pick a voice from \"My voices\" or one of ElevenLabs' "
+                                    f"default voices instead. (ElevenLabs: {reason})") from None
+            raise CartesiaError(f"ElevenLabs error {e.code}: {reason or detail}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise CartesiaError(f"Can't reach ElevenLabs ({getattr(e, 'reason', e)}). Check your internet connection.") from None
+
+    def voices(self, refresh=False):
+        if self._voices is not None and not refresh:
+            return self._voices
+        out, token = [], None
+        try:
+            for _ in range(10):
+                query = "/v2/voices?page_size=100&include_total_count=false" + (f"&next_page_token={token}" if token else "")
+                with self._open("GET", query, timeout=20) as r:
+                    page = json.loads(r.read())
+                for v in page.get("voices") or []:
+                    labels = v.get("labels") or {}
+                    gender = (labels.get("gender") or "").title()
+                    accent = (labels.get("accent") or "").title()
+                    # "professional" voices in your list are Voice Library voices you added: the API only allows
+                    # them on paid plans. "premade" (default) voices work on every plan.
+                    cat = v.get("category")
+                    mine = cat in ("cloned", "generated")
+                    group = ("ElevenLabs · My voices" if mine else "ElevenLabs · Default voices (any plan)" if cat == "premade"
+                             else "ElevenLabs · Voice Library (paid plan needed)")
+                    out.append({"id": ELEVEN_PREFIX + v["voice_id"], "language": group, "name": v.get("name") or v["voice_id"],
+                                "label": f"{v.get('name')} — ElevenLabs{', ' + gender if gender else ''}{', ' + accent if accent else ''}",
+                                "detail": ", ".join(x for x in (gender, accent) if x), "mine": mine})
+                token = page.get("next_page_token")
+                if not page.get("has_more") or not token:
+                    break
+            self.error = None
+        except CartesiaError as e:
+            self.error = str(e)
+            return []
+        order = {"ElevenLabs · My voices": 0, "ElevenLabs · Default voices (any plan)": 1}
+        out.sort(key=lambda v: (order.get(v["language"], 2), v["name"].lower()))
+        self._voices = out
+        return out
+
+    def check(self):
+        if not self.api_key:
+            return "Add your ElevenLabs API key in Settings → Voice to use ElevenLabs voices."
+        self.voices()
+        return self.error
+
+    def synth_words(self, text, words, voice, speed):
+        """One sentence → (audio float32 @ SAMPLE_RATE, [(start, end)] per word)."""
+        import base64
+        body = {"text": text, "model_id": ELEVEN_MODEL,
+                "voice_settings": {"speed": round(min(1.2, max(0.7, float(speed))), 2)}}
+        with self._open("POST", f"/v1/text-to-speech/{voice[len(ELEVEN_PREFIX):]}/with-timestamps"
+                                f"?output_format=pcm_{SAMPLE_RATE}", body, timeout=120) as r:
+            data = json.loads(r.read())
+        pcm = base64.b64decode(data.get("audio_base64") or "")
+        audio = (np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0)
+        if not len(audio):
+            raise CartesiaError("ElevenLabs returned no audio for: " + text[:60])
+        al = data.get("alignment") or {}
+        chars, st, en = al.get("characters") or [], al.get("character_start_times_seconds") or [], \
+            al.get("character_end_times_seconds") or []
+        total = len(audio) / SAMPLE_RATE
+        if len(chars) == len(text) == len(st) == len(en):
+            spans = [(m.start(), m.end() - 1) for m in re.finditer(r"\S+", text)]
+            return audio, [(float(st[a]), float(max(st[a], en[b]))) for a, b in spans]
+        # Character list doesn't line up with our text: rebuild words from it and align by spelling.
+        api_words, starts, ends, cur, s = [], [], [], "", None
+        for ch, a, b in zip(chars, st, en):
+            if ch.isspace():
+                if cur:
+                    api_words.append(cur); starts.append(s); ends.append(prev_end)
+                cur, s = "", None
+            else:
+                cur += ch; s = a if s is None else s; prev_end = b
+        if cur:
+            api_words.append(cur); starts.append(s); ends.append(prev_end)
+        return audio, _align_words(words, api_words, starts, ends, total)
 
 
 class Narrator:
@@ -67,6 +327,8 @@ class Narrator:
         self._pipes = {}
         self._lock = threading.Lock()
         self.engine = self._pick_engine(engine)
+        self.cartesia = None          # set by the app when a Cartesia API key is saved
+        self.eleven = None            # set by the app when an ElevenLabs API key is saved
 
     # ---- setup -------------------------------------------------------------------------------
     def _onnx_ready(self):
@@ -87,8 +349,12 @@ class Narrator:
     def engine_label(self):
         return {"onnx": "Kokoro (ONNX)", "torch": "Kokoro (PyTorch)"}.get(self.engine, "Kokoro")
 
-    def check(self):
-        """Return None when Kokoro is usable, otherwise a human-readable problem."""
+    def check(self, voice=None):
+        """Return None when the voice's engine (Kokoro by default) is usable, otherwise a human-readable problem."""
+        if is_cartesia(voice):
+            return self.cartesia.check() if self.cartesia else "Add your Cartesia API key in Settings → Voice to use Cartesia voices."
+        if is_eleven(voice):
+            return self.eleven.check() if self.eleven else "Add your ElevenLabs API key in Settings → Voice to use ElevenLabs voices."
         if self.engine == "torch":
             if not _has_module("kokoro"):
                 return "The Kokoro Python package (pip install kokoro) is not installed in this Python."
@@ -314,7 +580,9 @@ class Narrator:
         """Audio + per-word timings for one sentence, from cache when possible.
         Returns (audio, words, times, was_cached)."""
         words = text.split()
-        key = hashlib.sha1(json.dumps([CACHE_VERSION, self._model_id(),
+        model = (f"cartesia:{CARTESIA_MODEL}" if is_cartesia(voice) else
+                 f"eleven:{ELEVEN_MODEL}" if is_eleven(voice) else self._model_id())
+        key = hashlib.sha1(json.dumps([CACHE_VERSION, model,
                                        voice, round(float(speed), 3), text]).encode()).hexdigest()
         path = self.cache_dir / f"{key}.npz"
         if path.exists():
@@ -323,16 +591,38 @@ class Narrator:
                 return data["audio"], words, [tuple(t) for t in data["times"].tolist()], True
             except Exception:
                 path.unlink(missing_ok=True)
-        with self._lock:
-            if self.engine == "torch":
-                audio, times = self._synth_torch(text, words, voice, speed)
-            else:
-                audio, times = self._synth_onnx(words, voice, speed)
+        if is_cartesia(voice) or is_eleven(voice):
+            cloud, name = (self.cartesia, "Cartesia") if is_cartesia(voice) else (self.eleven, "ElevenLabs")
+            if not cloud:
+                raise CartesiaError(f"Add your {name} API key in Settings → Voice to use {name} voices.")
+            with self._lock:      # one paid request per sentence, even if two tasks ask at the same time
+                if path.exists():
+                    data = np.load(path)
+                    return data["audio"], words, [tuple(t) for t in data["times"].tolist()], True
+                if cloud is self.cartesia:
+                    audio, api_words, starts, ends = cloud.synth(text, voice, speed)
+                    times = _align_words(words, api_words, starts, ends, len(audio) / SAMPLE_RATE)
+                else:
+                    audio, times = cloud.synth_words(text, words, voice, speed)
+                audio, times = self._trim(audio, times)
+                self._store(path, audio, times)
+            return audio, words, times, False
+        else:
+            with self._lock:
+                if self.engine == "torch":
+                    audio, times = self._synth_torch(text, words, voice, speed)
+                else:
+                    audio, times = self._synth_onnx(words, voice, speed)
+        audio = self._store(path, audio, times)
+        return audio, words, times, False
+
+    @staticmethod
+    def _store(path, audio, times):
         audio = audio.astype(np.float32)
         tmp = path.with_suffix(".tmp.npz")
         np.savez(tmp, audio=audio, times=np.array(times, dtype=np.float64))
         tmp.replace(path)
-        return audio, words, times, False
+        return audio
 
     def scene(self, script, voice, speed, sentence_gap=0.2, words_per_caption=5, cancelled=None):
         """Narration for one scene. Returns (audio, captions, sentences_synthesized)."""
