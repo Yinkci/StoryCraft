@@ -50,7 +50,8 @@ DEFAULT_SETTINGS = {
                   "words_per_caption": 5},
     "imagegen": {"style": "", "no_text": True, "references": [], "continuity": True},
     "story": {"continues_from": "",        # project file of the episode this one continues
-              "world": ""},                # what the world looks like now (e.g. "a week into a zombie outbreak")
+              "world": "",                 # what the world looks like now (e.g. "a week into a zombie outbreak")
+              "ruined": True},             # zombie stories: places look decayed; off = the outbreak just started
     "title": {"enabled": False, "lines": [{"text": "", "size": 90, "offset": 0}], "line_spacing": 85, "font": "Impact", "color": "#FFFFFF",
               "highlight": "#FF8A1F", "outline": 4, "outline_color": "#000000", "shadow": 2, "bold": False,
               "uppercase": True, "position_x": 50, "position_y": 5, "duration": 0},
@@ -216,6 +217,15 @@ def narrate(project, narrator, job, progress_span=(0.0, 1.0)):
     return out
 
 
+def scene_hold(project, i):
+    """Extra seconds the user asked scene i to stay on screen after its narration (0–30)."""
+    scenes = project.get("scenes") or []
+    try:
+        return min(30.0, max(0.0, float(scenes[i].get("hold") or 0)))
+    except (IndexError, TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 def build_timeline(project, narration):
     """Frame-exact scene durations, the full narration track and global caption events."""
     s = merged_settings(project)
@@ -234,6 +244,7 @@ def build_timeline(project, narration):
             tail = max(0.0, float(t["scene_pause"]))
             if d_frames:
                 tail = max(tail, d_frames / fps + 0.15)   # the whole transition fits in the pause
+        tail += scene_hold(project, i)                    # per-scene extra seconds before moving on
         frames = math.ceil((lead_in + item["speech"] + tail) * fps - 1e-6)
         scenes.append({**item, "start_frame": frame, "frames": frames,
                        "start": frame / fps, "duration": frames / fps})
@@ -400,6 +411,60 @@ def render_blank(frames, width, height, fps, preview, job):
     return out
 
 
+# ---- joining scene clips ---------------------------------------------------------------------
+# Every input clip gets its own H.264 decoder; dozens of 1080p decoders open at once run out of
+# memory ("Could not allocate memory"), so long projects are joined in batches first.
+MAX_JOIN_INPUTS = 12
+
+
+def join_filters(starts, d, kind, fps):
+    """Filter graph joining inputs 0..n-1, where input i begins starts[i] frames into the result."""
+    n = len(starts)
+    parts = [f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS[v{i}]" for i in range(n)]
+    if n == 1:
+        return parts, "v0"
+    if d == 0:
+        parts.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vc]")
+        return parts, "vc"
+    last = "v0"
+    for i in range(1, n):
+        parts.append(f"[{last}][v{i}]xfade=transition={kind}:duration={d / fps:.6f}:"
+                     f"offset={(starts[i] - starts[0]) / fps:.6f}[x{i}]")
+        last = f"x{i}"
+    return parts, last
+
+
+def join_in_batches(clips, starts, d, kind, fps, work, job, preview):
+    """Join clips into near-lossless parts of at most MAX_JOIN_INPUTS until few enough remain."""
+    rnd = 0
+    while len(clips) > MAX_JOIN_INPUTS:
+        rnd += 1
+        new_clips, new_starts = [], []
+        groups = list(range(0, len(clips), MAX_JOIN_INPUTS))
+        for g, a in enumerate(groups):
+            if job.cancelled():
+                raise Cancelled()
+            cl, st = clips[a:a + MAX_JOIN_INPUTS], starts[a:a + MAX_JOIN_INPUTS]
+            if len(cl) == 1:
+                new_clips.append(cl[0])
+                new_starts.append(st[0])
+                continue
+            job.update(f"Joining scenes {a + 1}–{a + len(cl)}", 0.6)
+            parts, last = join_filters(st, d, kind, fps)
+            out = work / f"part{rnd}_{g}.mp4"
+            args = []
+            for clip in cl:
+                args += ["-threads", "2", "-i", str(clip)]
+            run_ffmpeg(args + ["-filter_complex", ";".join(parts), "-map", f"[{last}]", "-an",
+                               "-c:v", "libx264", "-preset", "ultrafast" if preview else "veryfast",
+                               "-crf", "18" if preview else "8", "-pix_fmt", "yuv420p",
+                               "-color_range", "tv", "-r", str(fps), str(out)], job)
+            new_clips.append(out)
+            new_starts.append(st[0])
+        clips, starts = new_clips, new_starts
+    return clips, starts
+
+
 # ---- full render -----------------------------------------------------------------------------
 def render(project, narrator, job, preview):
     """Render the project. Preview = half resolution, fast encode, same timeline."""
@@ -442,28 +507,21 @@ def render(project, narrator, job, preview):
             clips.append(clip)
             used.append(actual)
 
+        kind = "fadeblack" if s["transition"]["type"] == "fadeblack" else "fade"
+        # Frame where each clip begins in the finished video (later clips start d frames early to overlap).
+        starts = [0] + [sc["start_frame"] - d for sc in tl["scenes"][1:]]
+        clips, starts = join_in_batches(clips, starts, d, kind, fps, work, job, preview)
+        n = len(clips)
+
         args = []
         for clip in clips:
-            args += ["-i", str(clip)]
+            args += ["-threads", "2", "-i", str(clip)]
         args += ["-i", "narration.wav"]
         music = s["music"]
         use_music = music["enabled"] and music["file"] and float(music["volume"]) > 0
         if use_music:
             args += ["-stream_loop", "-1", "-i", str(music["file"])]      # loops for the whole video
-        parts = [f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS[v{i}]" for i in range(n)]
-        if n == 1:
-            last = "v0"
-        elif d == 0:
-            parts.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vc]")
-            last = "vc"
-        else:
-            kind = "fadeblack" if s["transition"]["type"] == "fadeblack" else "fade"
-            last = "v0"
-            for i in range(1, n):
-                offset = (tl["scenes"][i]["start_frame"] - d) / fps
-                parts.append(f"[{last}][v{i}]xfade=transition={kind}:duration={d / fps:.6f}:"
-                             f"offset={offset:.6f}[x{i}]")
-                last = f"x{i}"
+        parts, last = join_filters(starts, d, kind, fps)
         sub_filter = "ass=subs.ass," if burn else ""
         parts.append(f"[{last}]{sub_filter}scale=out_range=tv,format=yuv420p[out]")  # JPGs are full-range; output standard TV range
         audio_map = f"{n}:a"

@@ -101,7 +101,7 @@
             <option value="cartesia">Cartesia — online</option>
             <option value="eleven">ElevenLabs — online</option>
           </select></div>
-        <div class="field"><label>Voice <span class="hint" id="voiceCount"></span></label><select id="sVoice"></select></div>
+        <div class="field"><label>Voice <span class="hint" id="voiceCount"></span> <button type="button" class="icon-btn" id="btnVoiceRefresh" title="Reload the voice list (e.g. after designing or adding a voice on ElevenLabs)">↻</button></label><select id="sVoice"></select></div>
         <div class="field"><label>Speed <output id="oSpeed"></output></label>
           <input type="range" id="sSpeed" min="0.5" max="2" step="0.05"></div>
         <div class="row">
@@ -134,6 +134,9 @@
           <textarea id="epWorld" rows="3" placeholder="e.g. 3 days into a zombie outbreak: abandoned cars with open doors, trash blowing in the street, broken and boarded-up windows, no traffic, smoke in the distance"></textarea>
           <p class="muted small">How the places look at this point in the story. It wins over the cleaner places in the style examples and earlier
             images. A new episode copies it from the one it continues — update it as things get worse.</p></div>
+        <div class="field"><label class="toggle"><input type="checkbox" id="epRuined"> World already in ruin</label>
+          <p class="muted small">On: places look decayed (overgrown, littered, cracked, broken windows). Off: the outbreak has just
+            started — houses, streets and shops still look normal and kept, with damage only where the story describes it.</p></div>
         <div class="field"><label>Model <span class="hint">the ChatGPT model Codex uses for scene images</span></label>
           <select id="igModel"><option value="">Codex default</option></select></div>
         <div class="sub-group">
@@ -451,6 +454,7 @@
         <button class="btn sm act-play" title="Hear this scene's narration">▶ Narration</button>
         <button class="btn sm act-image" title="Generate this scene's image with ChatGPT">🎨 Image</button>
         <select class="motion sm" title="Camera movement for this scene"></select>
+        <label class="hold-wrap" title="Extra seconds to stay on this scene after the narration, before the next scene starts">⏸ +<input type="number" class="hold" min="0" max="30" step="0.5">s</label>
         <span class="duration" title="Scene length (from the generated narration)">—</span>
         <span class="scene-icons">
         <button class="icon-btn act-up" title="Move up">↑</button>

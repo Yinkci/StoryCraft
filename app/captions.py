@@ -40,6 +40,8 @@ def split_sentences(text):
 WEAK_ENDINGS = {"a", "an", "the", "of", "to", "in", "on", "at", "for", "with", "and", "or", "but",
                 "your", "my", "his", "her", "their", "our", "its", "from", "by", "into", "as", "is",
                 "was", "that", "this", "very", "so", "be"}
+RESTARTS = {"but", "and", "so", "then", "yet", "or", "however", "still", "because", "now"}
+PAUSE_BREAK = 0.18   # seconds of silence between words that reads as a pause
 
 
 def _bare(word):
@@ -65,16 +67,31 @@ def _split_clause(indexes, words, target):
     return [indexes[a:b] for a, b in zip(bounds, bounds[1:]) if b > a]
 
 
-def split_phrases(words, target):
+def _clause_ends(words, i, word_times):
+    """True when the caption should break after words[i]."""
+    if SOFT_BREAK.search(words[i]):
+        return True
+    if i + 1 >= len(words) or _bare(words[i]) in WEAK_ENDINGS:
+        return False
+    # "...a better future But don't..." — a capitalized linking word mid-sentence is a missing period.
+    nxt = words[i + 1].lstrip("\"'“(")
+    if nxt[:1].isupper() and _bare(nxt) in RESTARTS:
+        return True
+    # The voice paused here even though the text has no punctuation.
+    return bool(word_times) and word_times[i + 1][0] - word_times[i][1] >= PAUSE_BREAK
+
+
+def split_phrases(words, target, word_times=None):
     """Group a sentence's words into caption phrases of about `target` words.
 
-    Returns lists of word indexes. Clauses (split at , ; : dashes) are kept together when short,
-    tiny clauses join the next one, and long clauses are split into even chunks."""
+    Returns lists of word indexes. Clauses (split at , ; : dashes, a capitalized "But"/"And"...
+    or an audible pause) are kept together when short, tiny clauses join the next one, and
+    long clauses are split into even chunks."""
     target = max(1, int(target))
     clauses, current = [], []
     for i, word in enumerate(words):
         current.append(i)
-        if SOFT_BREAK.search(word):
+        if _clause_ends(words, i, word_times):
             clauses.append(current)
             current = []
     if current:
@@ -97,7 +114,7 @@ def split_phrases(words, target):
 def build_captions(words, word_times, target, offset=0.0):
     """Turn per-word timings into caption events: [{'start','end','text'}] (seconds)."""
     events = []
-    for group in split_phrases(words, target):
+    for group in split_phrases(words, target, word_times):
         start = word_times[group[0]][0]
         end = max(word_times[i][1] for i in group)
         events.append({"start": offset + start, "end": offset + end,

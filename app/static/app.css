@@ -151,6 +151,9 @@ body.landscape .layout { grid-template-columns: minmax(0, 1.4fr) minmax(380px, 1
 .scene-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .scene-icons { display: inline-flex; gap: 2px; margin-left: auto; }
 .scene-controls select.motion { width: auto; flex: 0 1 210px; min-width: 120px; }
+.scene-controls .hold-wrap { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; opacity: .75; white-space: nowrap; }
+.scene-controls .hold-wrap input.hold { width: 52px; padding: 2px 4px; font-size: 12px; }
+.scene-controls .hold-wrap:has(input.on) { opacity: 1; font-weight: 600; }
 .duration {
   font-variant-numeric: tabular-nums; font-size: 12.5px; padding: 3px 9px; border-radius: 99px;
   background: var(--bg); border: 1px solid var(--border); color: var(--muted);

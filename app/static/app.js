@@ -76,6 +76,7 @@ function sceneDuration(index) {
   const d = s.transition.type === "cut" ? 0 : Math.max(1, Math.round(+s.transition.duration * fps)) / fps;
   let tail = last ? Math.max(0.2, +s.timing.end_hold) : Math.max(0, +s.timing.scene_pause);
   if (!last && d) tail = Math.max(tail, d + 0.15);
+  tail += Math.min(30, Math.max(0, +sc.hold || 0));   // per-scene extra seconds before moving on
   return Math.ceil((+s.timing.lead_in + n.speech + tail) * fps - 1e-6) / fps;
 }
 
@@ -220,6 +221,18 @@ function sceneElement(sc, i) {
     STATUS.motions.map((m) => `<option value="${m}">${MOTION_LABELS[m] || m}</option>`).join("");
   motion.value = sc.motion || "default";
   motion.addEventListener("change", () => { sc.motion = motion.value; markDirty(); });
+
+  const hold = $(".hold", el);
+  hold.value = +sc.hold || 0;
+  hold.classList.toggle("on", +sc.hold > 0);
+  hold.addEventListener("input", () => {
+    const v = Math.min(30, Math.max(0, parseFloat(hold.value) || 0));
+    sc.hold = v || undefined;
+    hold.classList.toggle("on", v > 0);
+    markDirty();
+    updateSceneInfo(el, sc, i);
+    updateTotals();
+  });
 
   thumb.addEventListener("click", () => pickReplacement(sc.id));
   $(".thumb-remove", thumb).addEventListener("click", (e) => {
@@ -374,6 +387,7 @@ const BIND = [
   ["sColor", "subtitles", "color"], ["sOutlineColor", "subtitles", "outline_color"],
   ["sBold", "subtitles", "bold", "bool"], ["sUpper", "subtitles", "uppercase", "bool"],
   ["igNoText", "imagegen", "no_text", "bool"], ["igUsePrev", "imagegen", "continuity", "bool"], ["epWorld", "story", "world"],
+  ["epRuined", "story", "ruined", "bool"],
   ["tEnabled", "title", "enabled", "bool"], ["tFont", "title", "font"], ["tColor", "title", "color"],
   ["tHighlight", "title", "highlight"], ["tOutlineColor", "title", "outline_color"],
   ["tUpper", "title", "uppercase", "bool"], ["tBold", "title", "bold", "bool"],
@@ -485,6 +499,21 @@ $("#sEngine").addEventListener("change", () => {
   updateVoiceUI();
 });
 $("#sVoice").addEventListener("change", updateVoiceUI);
+
+// Voices designed or added on ElevenLabs / Cartesia after the app started only show up after a re-fetch.
+$("#btnVoiceRefresh").addEventListener("click", async (e) => {
+  const btn = e.currentTarget, engine = $("#sEngine").value, keep = $("#sVoice").value;
+  btn.disabled = true;
+  try {
+    STATUS = await api("/api/status?refresh_voices=1");
+    fillVoiceOptions(engine);
+    if ([...$("#sVoice").options].some((o) => o.value === keep)) $("#sVoice").value = keep;
+    updateVoiceUI();
+    const n = STATUS.voices.filter((v) => engineOf(v.id) === engine).length;
+    toast(`Voice list updated — ${n} ${engine === "kokoro" ? "Kokoro" : ENGINES[engine].name} voices.`);
+  } catch (err) { showMessage("Couldn't refresh voices", err.message); }
+  finally { btn.disabled = false; }
+});
 
 for (const engine of ["cartesia", "eleven"]) {
   const { name, api: path, keyBox, status } = ENGINES[engine];
@@ -1029,7 +1058,13 @@ async function startJob(kind) {
     setBusy(true);
     setProgress(`${JOB_LABEL[kind]}…`, 0);
     pollJob();
-  } catch (e) { showMessage("Could not start", e.message); }
+  } catch (e) {
+    if (!/another task is still running/i.test(e.message)) { showMessage("Could not start", e.message); return; }
+    if (await confirmBox("Another task is still running", "A narration, preview or export started earlier is still running. Cancel it?", "Cancel that task")) {
+      await api("/api/jobs/current/cancel", {}).catch(() => {});
+      toast("Cancelled the running task. Try again in a moment.");
+    }
+  }
 }
 
 async function pollJob() {
@@ -1127,6 +1162,22 @@ $("#btnCancel").addEventListener("click", () => {
 });
 
 /* ---------------------------------------------------------------- projects */
+/* Scripts written by an AI often carry "Visual:" / "Visual Prompt:" image notes and a "Narration:" label in the
+   narration. Those must never be spoken or captioned: keep only the narration, and move the image notes into the
+   scene's image prompt (only when it has none yet) so image generation still gets them. Returns true if changed. */
+function stripVisualText(sc) {
+  const text = sc.script || "";
+  const m = /(^|\n)[ \t]*[*_#>\-\s]*(?:visual(?:\s+prompt)?|image\s+prompt|scene\s+visual)[ \t]*[*_]*[ \t]*:[ \t]*[*_]*/i.exec(text);
+  let narration = m ? text.slice(0, m.index) : text;
+  const visual = m ? text.slice(m.index + m[0].length).trim() : "";
+  narration = narration.replace(/^[ \t]*[*_#>\-\s]*narration[ \t]*[*_]*[ \t]*:[ \t]*[*_]*[ \t]*/i, "").trim();
+  if (narration === text) return false;
+  sc.script = narration;
+  if (visual && !(sc.image_prompt || "").trim())
+    sc.image_prompt = `Illustrate this moment of the story:\n${narration}\n\nWhat to show:\n${visual}`;
+  return true;
+}
+
 function loadProject(project, path) {
   bulk_sel.ids.clear(); bulk_sel.anchor = null;
   state.project = project;
@@ -1136,6 +1187,11 @@ function loadProject(project, path) {
   // Older projects used "auto"/"blur"; contain keeps the whole picture.
   if (!["contain", "cover"].includes(state.project.settings.motion.fit)) state.project.settings.motion.fit = "contain";
   state.project.scenes.forEach((sc) => { sc.id ||= uid(); sc.motion ||= "default"; sc.script ??= ""; });
+  const cleaned = state.project.scenes.filter(stripVisualText).length;
+  if (cleaned) queueMicrotask(() => {   // after the caller's markClean(): this change still needs saving
+    markDirty();
+    toast(`Removed the Visual text from ${cleaned} scene${cleaned === 1 ? "" : "s"}. Save to keep it.`);
+  });
   state.path = path || null;
   state.preview = { url: null, sig: null };
   $("#previewVideo").removeAttribute("src");
@@ -1359,7 +1415,9 @@ $("#bulkText").addEventListener("input", () => { clearTimeout(rematchTimer); rem
 $("#bulkAdd").addEventListener("click", () => {
   const scenes = bulk.pairs.map((p) => {
     const im = p.image !== null ? bulk.images[p.image] : null;
-    return { id: uid(), image: im ? im.path : "", image_name: im ? im.name : "", script: p.script.trim(), motion: "default" };
+    const sc = { id: uid(), image: im ? im.path : "", image_name: im ? im.name : "", script: p.script.trim(), motion: "default" };
+    stripVisualText(sc);
+    return sc;
   });
   if ($("#bulkReplace").checked) state.project.scenes = scenes;
   else state.project.scenes.push(...scenes);
@@ -1369,7 +1427,7 @@ $("#bulkAdd").addEventListener("click", () => {
 });
 
 /* ---------------------------------------------------------------- scene images (ChatGPT via Codex) */
-const ig = { status: null, modalIndex: null, attempts: [], chosen: null, job: null, bulk: null };
+const ig = { status: null, modalIndex: null, attempts: [], chosen: null, job: null, bulk: null, bagScans: {} };
 const IG = () => S().imagegen;
 
 async function refreshImageStatus(force = false) {
@@ -1603,7 +1661,75 @@ function sceneCharacters(i, promptText) {
   const sc = state.project.scenes[i], chars = usableCharacters();
   if (Array.isArray(sc.image_characters)) return chars.filter((c) => sc.image_characters.includes(c.id));
   const text = `${promptText ?? ""} ${sc.script || ""}`;
-  return chars.filter((c) => c.main || nameMentioned(text, c.name));
+  // The main character is the narrator ("you"/"I"): left out of shots that neither address nor name them.
+  const narrator = /\b(you|your|yours|yourself|i|me|my|we|us|our)\b/i.test(text);
+  return chars.filter((c) => (c.main && narrator) || nameMentioned(text, c.name));
+}
+/* Who is in scene i: the ones it names (or the per-scene pick), plus people from the last few scenes who are still
+   with them — narration often stops naming someone who is standing right there ("you reach for the handle"). */
+const CARRY_BACK = 3;
+function presentCharacters(i, promptText) {
+  const now = sceneCharacters(i, promptText), ids = new Set(now.map((c) => c.id)), carried = [];
+  for (let k = i - 1; k >= Math.max(0, i - CARRY_BACK); k--) {
+    for (const c of sceneCharacters(k, state.project.scenes[k].image_prompt)) {
+      if (!ids.has(c.id)) { ids.add(c.id); carried.push(c); }
+    }
+  }
+  return { now, carried, all: [...now, ...carried] };
+}
+
+/* When the story goes back to people or a place last shown more than two scenes ago (e.g. opening the door
+   of the room the others stayed in), the latest image that showed them — the last two scenes don't. */
+const PLACE_WORDS = /\b(bedroom|living room|kitchen|bathroom|basement|cellar|attic|garage|hall(?:way)?|landing|porch|yard|lobby|office|storeroom|back room|upstairs room|motel room|car)\b/gi;
+function returnImage(i, promptText) {
+  const ok = (k) => { const sc = state.project.scenes[k]; return sc && sc.image && !state.missing.has(sc.image); };
+  const textOf = (k) => `${state.project.scenes[k].image_prompt || ""} ${state.project.scenes[k].script || ""}`.toLowerCase();
+  const recent = [i - 1, i - 2].filter((k) => k >= 0);
+  // A place this scene names that the last two scenes didn't.
+  const places = [...new Set((`${promptText ?? ""} ${state.project.scenes[i].script || ""}`.toLowerCase().match(PLACE_WORDS) || []))]
+    .filter((p) => !recent.some((k) => textOf(k).includes(p)));
+  for (const p of places) {
+    for (let k = i - 3; k >= 0; k--) if (ok(k) && textOf(k).includes(p)) return { at: k, why: `the ${p}` };
+  }
+  // Or people this scene names who weren't in the last two scenes: where they were when we last saw them.
+  const recentIds = new Set(recent.flatMap((k) => sceneCharacters(k, state.project.scenes[k].image_prompt).map((c) => c.id)));
+  let best = null;
+  for (const c of sceneCharacters(i, promptText).filter((c) => !c.main && !recentIds.has(c.id))) {
+    for (let k = i - 3; k >= 0; k--) {
+      if (ok(k) && sceneCharacters(k, state.project.scenes[k].image_prompt).some((x) => x.id === c.id)) {
+        if (!best || k > best.at) best = { at: k, why: (c.name || "").trim() };
+        break;
+      }
+    }
+  }
+  return best;
+}
+
+/* The latest door the story opened, closed or locked, in this scene or the few before it, so the next shot keeps
+   that door in the same state (open/closed, which way it swung, handle on the same edge). */
+function doorState(i) {
+  const main = usableCharacters().find((c) => c.main);
+  let found = null;
+  for (let k = Math.max(0, i - CARRY_BACK); k <= i; k++) {
+    const sc = state.project.scenes[k];
+    const prompt = (sc.image_prompt || "").replace(/^Illustrate this moment of the story:\s*/i, "");
+    const texts = [sc.script || "", prompt.trim() === (sc.script || "").trim() ? "" : prompt];
+    for (const t of texts) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) {
+      if (!/\bdoors?\b/i.test(s)) continue;
+      let st = null;
+      if (/\block\w*\b/i.test(s) && !/\bunlock/i.test(s)) st = "CLOSED and locked";
+      else if (/\b(clos\w*|shut\w*|slam\w*)\b/i.test(s)) st = "CLOSED";
+      else if (/\b(kick\w*|smash\w*|broke|break\w*|burst\w*|bust\w*|giv\w* way|gave way)\b/i.test(s)) st = "OPEN, forced in — it swung hard away from whoever broke it, into the space beyond";
+      else if (/\bpush\w*\b/i.test(s)) st = "OPEN, PUSHED open — it swung AWAY from the person who pushed it, into the room beyond (not toward them)";
+      else if (/\bpull\w*\b/i.test(s)) st = "OPEN, PULLED open — it swung TOWARD the person who pulled it";
+      else if (/\b(open\w*|unlock\w*)\b/i.test(s) && !/\babout to open\b|\bbefore (?:you )?open/i.test(s)) st = "OPEN";
+      if (!st) continue;
+      const who = /\b(you|your)\b/i.test(s) ? (main?.name || "the main character").trim()
+        : (usableCharacters().find((c) => !c.main && nameMentioned(s, c.name))?.name || "").trim();
+      found = { at: k, sentence: s.trim(), state: st, who };
+    }
+  }
+  return found;
 }
 
 const MAX_REFS = 5;   // ChatGPT's image tool rejects requests with more than five reference images
@@ -1633,15 +1759,24 @@ function referencePlan(i, promptText) {
       .map((w) => (w ? sceneText.search(new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)) : -1)).filter((p) => p >= 0);
     return hits.length ? Math.min(...hits) : Infinity;
   };
-  const ranked = sceneCharacters(i, promptText).filter((c) => usable(c.images).length)
-    .map((c, n) => ({ c, key: [c.main ? 0 : 1, firstMention(c), n] }))
-    .sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2]).map((x) => x.c);
+  const seen = new Set();   // two entries sharing one picture (e.g. "entrance" and "barricade entrance") count once
+  // People still there from the last scenes come after the ones this scene names.
+  const present = presentCharacters(i, promptText), carriedIds = new Set(present.carried.map((c) => c.id));
+  const ranked = present.all.filter((c) => usable(c.images).length)
+    .map((c, n) => ({ c, key: [c.main ? 0 : 1, carriedIds.has(c.id) ? 1 : 0, firstMention(c), n] }))
+    .sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2] || a.key[3] - b.key[3]).map((x) => x.c)
+    .filter((c) => !seen.has(usable(c.images)[0]) && seen.add(usable(c.images)[0]));
   const chars = ranked.length > 3 ? ranked.slice(0, 2) : ranked;
   const grouped = ranked.length > 3 ? ranked.slice(2, 8) : [];
   const free = MAX_REFS - chars.length - (grouped.length ? 1 : 0);
-  const prevCount = continuity ? (free >= 4 && ok(prev2) ? 2 : 1) : 0;
+  // Going back to people or a place from further back: their latest image takes the place of the 2nd previous scene,
+  // as long as at least one style example still fits.
+  const back = IG().continuity !== false ? returnImage(i, promptText) : null;
+  const backOk = !!back && ok(state.project.scenes[back.at]);
+  const prevCount = continuity ? (free >= 4 && ok(prev2) && !backOk ? 2 : 1) : 0;
+  const backCount = backOk && free - prevCount >= 2 ? 1 : 0;
   const moody = !!(S().story?.world || "").trim();   // the episode's world text sets colors and mood
-  add(styleExamples(i, free - prevCount), "ART STYLE examples. Copy ONLY their drawing style — line work, character proportions, " +
+  add(styleExamples(i, free - prevCount - backCount), "ART STYLE examples. Copy ONLY their drawing style — line work, character proportions, " +
     (moody ? "and the flat way shapes are colored and shaded (NOT their colors, brightness or cozy mood: those come from " +
       "THE WORLD RIGHT NOW)" : "color palette and shading") +
     " — so the new image looks like it comes from the same series. Do NOT copy their places, objects, " +
@@ -1652,7 +1787,9 @@ function referencePlan(i, promptText) {
     const earlier = prevCount === 2 ? [prev2.image] : [];
     add([...earlier, prev.image], `the PREVIOUS SCENE${earlier.length ? "S" : ""} (${earlier.length ? `${sceneLabel(i - 2)} and ` : ""}${sceneLabel(i - 1)}). ` +
       "They may show what the main character was looking at rather than where they are. Use them for continuity of the " +
-      "place, layout and lighting, and to keep every named person who already appeared looking THE SAME: same hairstyle, clothes, " +
+      "place, layout and lighting (NOT their rendering: if they look shinier, wetter or more detailed than the ART STYLE " +
+      "examples, that drift is a mistake — draw this image in the examples' flat finish), and to keep every named person " +
+      "who already appeared looking THE SAME and holding the SAME things (weapons, tools, lights): same hairstyle, clothes, " +
       "accessories and colors (unless the narration says they changed) — BUT for anyone who also has a CHARACTER reference " +
       "image attached, that reference always wins: if an earlier image drew them with different clothes or hair, it was a " +
       "mistake, so correct it here instead of copying it. Unnamed people — infected, zombies, crowds, extras — " +
@@ -1665,6 +1802,13 @@ function referencePlan(i, promptText) {
       "camera angle, distance, framing, composition or poses: this image is a completely new shot of the next moment — but a new " +
       "camera angle only changes the framing, never where the place is or what can be seen outside it.");
   }
+  if (backCount) add([state.project.scenes[back.at].image], `an EARLIER SCENE (${sceneLabel(back.at)}): the last time we saw ` +
+    `${back.why} — this scene goes back to them. If this scene is in that same place (for example looking into that room ` +
+    "through its door), use this image for that place's layout, furniture, windows and lighting, and for where the people " +
+    "who stayed there were — it is what is on the other side now, so never draw it as an empty or dark space. Things may " +
+    "have changed since (the story so far says what happened); the PREVIOUS SCENE images still decide where the main " +
+    "character is standing. If this scene is somewhere else, use it only for how those people look. Do NOT copy its " +
+    "camera angle, framing or poses.");
   // A second image per character only if slots are left over.
   let spare = MAX_REFS - files.length - chars.length - (grouped.length ? 1 : 0);
   if (grouped.length && files.length < MAX_REFS) {
@@ -1677,11 +1821,18 @@ function referencePlan(i, promptText) {
   }
   for (const c of chars) {
     const nm = (c.name || "the main character").trim();
-    add(usable(c.images).slice(0, spare-- > 0 ? 2 : 1),`the character "${nm}"${c.description ? ` (${c.description.trim()})` : ""}. Draw ${nm} exactly like this: same design, body shape, clothes and colors. ` +
+    add(usable(c.images).slice(0, spare-- > 0 ? 2 : 1),`the character "${nm}"${c.description ? ` (${c.description.trim()})` : ""}. Draw ${nm} exactly like this: same design, body shape, clothes and colors (body size and build always follow the SCALE rule). ` +
       `${nm}'s FACE and HAIR come from this reference, not from the generic series face: copy the exact eye shape and size ` +
       "(e.g. tall ovals vs small dots), whether a mouth or nose is shown, the face proportions, and the hairstyle's shape, " +
-      "volume, length and bangs. Keep them recognizable even when small in a wide shot. " +
+      "volume, length and bangs. Keep them recognizable even when small in a wide shot — by their clothes, hat and hair colors, never by drawing them bigger than the distance allows." +
       "Use it ONLY for how they look: never copy its layout, background, labels, poses, or the way figures stand in a row. " +
+      "Copy their DESIGN, not how the reference is rendered: if it is painted with wet shine, glossy highlights, rain or " +
+      "fine texture, draw the same design in the series' flat, matte style. Its colors are lit by THIS scene's light: " +
+      "the reference's brightness is not theirs to keep — in a dark place they are as dark as everything else. " +
+      `POSE: the reference shows ${nm} in just ONE pose — do NOT repeat it. Choose ${nm}'s pose, stance, body angle, head ` +
+      "turn and arm and leg positions from what they are doing in THIS scene (e.g. walking, lurking, turning, crouching, " +
+      "lunging, standing still, seen from the side or behind, half hidden). If the scene doesn't say, pick a natural pose " +
+      "that is clearly different from the reference's, and from the camera angle the reference uses. " +
       `${nm}'s own design wins over the general style rules: if the reference gives ${nm} an unusual feature (a huge or ` +
       "slit mouth, sharp teeth, claws, odd eyes, a monster body), always draw it exactly as shown whenever that part is " +
       "visible — it is the character's design, not an exaggerated face or gore, and must not be softened, shrunk or hidden. " +
@@ -1698,15 +1849,17 @@ const SHOTS = {
   closeup: ["Close-up reaction", "CLOSE-UP: tight on a character's face and upper body. Show the emotion in the series' simple style — eyebrows, a small mouth shape and body language — never a huge open mouth or an exaggerated face."],
   ots: ["Over the shoulder", "OVER-THE-SHOULDER SHOT: from behind the main character's shoulder (partly visible in the foreground), looking at what they see; that subject is sharp and in focus."],
   pov: ["Point of view", "POINT-OF-VIEW SHOT: exactly what \"you\" see, filling the frame; the main character is not visible (at most their hands)."],
-  action: ["Action", "ACTION SHOT: show the action clearly, characters caught mid-movement, camera slightly tilted; simple motion lines at most."],
+  action: ["Action", "ACTION SHOT: show the action clearly, characters caught mid-movement, camera slightly tilted; simple motion lines at most. Pull back far enough to see whole bodies and what they are hitting or breaking, so the size of everything stays readable."],
   low: ["Low angle", "LOW-ANGLE SHOT: camera low, looking up at the characters."],
   high: ["High angle", "HIGH-ANGLE SHOT: camera above looking down, showing the layout of the place and the characters smaller."],
-  detail: ["Detail / insert", "DETAIL SHOT: a close view of the important object or small action from the narration."],
+  detail: ["Detail / insert", "DETAIL SHOT: a close view of the important object or small action from the narration. If THIS SCENE asks to show a person with it (e.g. \"you listening to the phone\"), that person is in the shot — at least head and shoulders, face visible — never only a hand."],
 };
-const SHOT_ROTATION = ["medium", "low", "closeup", "high", "ots", "action", "detail", "establishing", "pov"];
+// No close-up here: a close-up only fits a reaction (see SHOT_CUES); picked at random it blows a creature or an
+// action moment up into a giant torso filling the frame.
+const SHOT_ROTATION = ["medium", "low", "high", "ots", "action", "detail", "establishing", "pov"];
 const SHOT_CUES = [
   ["ots", /\b(notic\w*|see|saw|seeing|spot\w*|look\w* (at|out|through|up)|watch\w*|star(e|ed|ing)|glanc\w*|through the window|outside)\b/],
-  ["action", /\b(run|ran|running|sprint\w*|swing|swung|jump\w*|punch\w*|kick\w*|tackl\w*|fight\w*|chas\w*|throw\w*|threw|crash\w*|slam\w*|grab\w*|dodg\w*|fall\w*|fell|smash\w*|charg\w*|attack\w*|knock\w*|flying)\b/],
+  ["action", /\b(run|ran|running|sprint\w*|swing|swung|jump\w*|punch\w*|kick\w*|tackl\w*|fight\w*|chas\w*|throw\w*|threw|crash\w*|slam\w*|grab\w*|dodg\w*|fall\w*|fell|smash\w*|charg\w*|attack\w*|knock\w*|flying|strik\w*|struck|burst\w*|shatter\w*|break\w*|broke|lung\w*|bash\w*|ram(s|med|ming)?|shov\w*)\b/],
   ["closeup", /\b(realiz\w*|feel|felt|think|thought|panic\w*|scream\w*|shock\w*|fear|scared|terrified|regret\w*|smil\w*|laugh\w*|cr(y|ied)|sigh\w*|wonder\w*|froze|freez\w*|heart|gulp\w*)\b/],
   ["detail", /\b(phone|screen|note|keys?|sign|basket|noodles?|box|clock|wallet|receipt|label|bottle|can)\b/],
 ];
@@ -1720,6 +1873,10 @@ function sceneShots(upTo) {
     let shot = SHOTS[sc.shot] ? sc.shot : null;
     if (!shot) {
       shot = k === 0 ? "establishing" : (SHOT_CUES.find(([, re]) => re.test(text)) || [])[0] || SHOT_ROTATION[k % SHOT_ROTATION.length];
+      // An object word ("phone") alone mustn't shrink the shot to that object when the scene is about a person
+      // using it or a room full of people ("you listening to the phone", "many coworkers panicking").
+      if (shot === "detail" && (/\b(you|your|he|she|they)\b[^.]{0,40}\b(listen\w*|talk\w*|call\w*|speak\w*|hold\w*|stand\w*|sit\w*|look\w*|watch\w*)\b/.test(text) ||
+        /\b(people|coworkers?|crowd|everyone|others|many)\b/.test(text))) shot = "medium";
       if (k > 0 && shot === shots[k - 1]) {
         const alt = { ots: "pov", pov: "ots", action: "low", closeup: "medium" }[shot];
         shot = alt && alt !== shots[k - 1] ? alt : SHOT_ROTATION.find((s) => s !== shots[k - 1] && s !== shot);
@@ -1775,8 +1932,8 @@ const TIME_LOOKS = {
   day: "daytime: daylight",
 };
 /* A time mentioned as a plan, worry or the past ("might spend the night outside", "don't expect me back
-   tonight", "before 5pm") doesn't say what time it is now. Judged on the clause the time is in. */
-const NOT_NOW = /\b(might|could|would|will|won't|wouldn't|shouldn't|if|possib\w*|before|until|till|in case|plan\w*|hop\w*|prepar\w*|expect\w*|through|last|spend\w*|spent|tomorrow|yesterday)\b/;
+   tonight", "before 5pm", "you survived the night") doesn't say what time it is now. Judged on the clause the time is in. */
+const NOT_NOW = /\b(might|could|would|will|won't|wouldn't|shouldn't|if|possib\w*|before|until|till|in case|plan\w*|hop\w*|prepar\w*|expect\w*|through|last|spend\w*|spent|tomorrow|yesterday|surviv\w*|endur\w*|outlast\w*|got through|earlier|previous\w*|since|ago|after (?:an?|another|one))\b/;
 const saysNow = (t, index) => !NOT_NOW.test(t.slice(0, index).split(/[.,;!?]/).pop());
 
 function timeOfDay(i) {
@@ -1808,8 +1965,8 @@ function timeOfDay(i) {
 }
 
 
-function fullImagePrompt(i, scenePrompt) {
-  const chars = sceneCharacters(i, scenePrompt), main = chars.find((c) => c.main);
+function fullImagePrompt(i, scenePrompt, retry = 0) {
+  const present = presentCharacters(i, scenePrompt), chars = present.all, main = chars.find((c) => c.main);
   const plan = referencePlan(i, scenePrompt);
   const total = state.project.scenes.length;
   const shots = sceneShots(i), shot = shots[i], prevShot = shots[i - 1];
@@ -1822,7 +1979,11 @@ function fullImagePrompt(i, scenePrompt) {
     "and atmosphere come from THE WORLD RIGHT NOW below. It replaces the 'plain, even lighting', 'muted natural palette', " +
     "'one soft shadow tone' and 'simple backgrounds' parts of this style — backgrounds should be as rich and atmospheric " +
     "as it describes. Only if it describes darkness, night or a creepy mood: strong contrast, deep near-black shadows " +
-    "filling corners and edges, light only where a light source is. If it describes daylight, keep daylight. Still drawn " +
+    "filling corners and edges, light only where a light source is. The same light falls on the CHARACTERS: in a dark " +
+    "scene every person and creature is dimmed and darkened like the room around them — darker, duller colors, faces and " +
+    "bodies partly in shadow, bright colors (such as orange fungus) muted, never glowing — and never lit more brightly or " +
+    "more colorfully than their surroundings, as if pasted in from a well-lit image. Keep the light level on them the " +
+    "same as in the previous scene when we're still in the same place. If it describes daylight, keep daylight. Still drawn " +
     "with the same flat outlines and flat color shapes." : ""));
   if (ART.rules.length) parts.push(`EXTRA RULES (always follow):\n${ART.rules.map((r) => `- ${r}`).join("\n")}`);
   if (plan.lines.length) parts.push(`REFERENCE IMAGES (attached, in this order):\n${plan.lines.map((l) => `- ${l}`).join("\n")}`);
@@ -1854,7 +2015,48 @@ ${previously}`);
     "outdoors, through windows and open doors, and inside where it fits — always seen from where the characters are " +
     "(from an upstairs window, looking down on it). It wins over the style examples and the previous " +
     "scene images: if they show a cleaner or more normal world, keep their layout but change their condition to match this.");
+  // Props alone (a few wrecked cars) leave the rest looking fresh: when the world is in ruin, age EVERY surface.
+  // Checked against the world text AND the story itself, since the world field is often left empty.
+  const storyText = [world, previousEpisodesText(), ...state.project.scenes.map((s) => s.script || "")].join(" ");
+  // The "World already in ruin" tickbox: off for a story set as the outbreak begins.
+  const ruined = S().story?.ruined !== false;
+  if (!ruined) parts.push("EARLY OUTBREAK (important): the outbreak has only just started, so the world is NOT a ruin yet. " +
+    "Places look normal, lived-in and maintained: trimmed lawns, intact clean windows, painted walls, tidy streets and " +
+    "sidewalks, cars parked normally, shops stocked and in order, homes furnished and clean. The ONLY damage, mess or " +
+    "abandonment is what the story itself describes in this or earlier scenes (a smashed window, a crashed car, a " +
+    "barricaded door) — nothing else is overgrown, cracked, littered, stained, peeling, looted or broken. If the style " +
+    "examples, character references or earlier images show a decayed world, do NOT copy that decay: draw the place clean.");
+  else if (/zombie|infected|outbreak|apocalyp|post-?apoc|wasteland|plague|pandemic|end of the world|overrun|horde/i.test(storyText))
+    parts.push("WORLD IN DECAY (important): the whole environment looks neglected and falling apart, not just a few props. " +
+      "Grass is overgrown, patchy and dried yellow-brown; weeds and vines push through cracked pavement, walls and steps. " +
+      "Walls are grimy and stained with peeling, faded paint and dirt streaks; windows are cracked, smashed, dusty or boarded. " +
+      "Roads and sidewalks are cracked and covered in litter, leaves, papers, debris and abandoned belongings. Doors hang open, " +
+      "fences are broken, signs are tilted or fallen, shop fronts are looted. Indoors: dust, overturned furniture, scattered " +
+      "items, stains. Colors are dull, dusty and desaturated (grey-brown, faded greens) — nothing looks fresh, clean, new, " +
+      "freshly painted or well kept. Keep the flat cartoon style; show the decay with simple flat shapes and outlines.");
   parts.push(`THIS SCENE (draw this moment):\n${scenePrompt.trim()}`);
+  // "Generate again" with the same prompt otherwise lands on the same picture every time.
+  if (retry > 0) parts.push(`NEW ATTEMPT (important): this scene has already been drawn ${retry} time${retry === 1 ? "" : "s"} ` +
+    "and the result was rejected because it did not show what THIS SCENE asks for. Re-read THIS SCENE and draw every point " +
+    "of it literally — every person it names is clearly visible (the main character with their face, not just a hand), and " +
+    "everything it asks for is there. Use a clearly different composition and camera position from an obvious first try.");
+  // Narration stops naming people who are standing right there; keep them in the shot.
+  const carried = present.carried.filter((c) => !c.main);
+  if (carried.length) parts.push(`STILL HERE: ${carried.map((c) => (c.name || "").trim()).join(", ")} ` +
+    `${carried.length === 1 ? "was" : "were"} with the main character in the last scenes and ${carried.length === 1 ? "is" : "are"} ` +
+    "still right there, even though this scene's narration doesn't name them — draw them in the same place relative to the " +
+    "main character as in the previous scene images (for example still just behind them), holding the same things. Leave " +
+    "someone out only if the story says they left, or if the camera clearly can't see that spot.");
+  const door = doorState(i);
+  if (door) parts.push(`DOOR (continuity): ${door.at === i ? "this scene" : sceneLabel(door.at)} says “${door.sentence}”. ` +
+    `So that door is now ${door.state}${door.who ? `, and it was ${door.who} who did it` : ""}. ` +
+    "It is the SAME door as in the previous scene images: same place in the wall, hinges on the same side, and the handle " +
+    "stays on the same edge — the edge that swings, opposite the hinges (never move it to the hinge side). " +
+    (/^OPEN/.test(door.state)
+      ? `${door.who ? `${door.who} is still at the doorway where they opened it` : "Whoever opened it is still at the doorway"} ` +
+        "unless the narration says they moved. Anyone on the other side did NOT open it and is not holding it (unless the " +
+        "narration says so): they are seen THROUGH the open doorway, in the room beyond as it looked last time we saw it."
+      : "Keep it shut in this image unless this scene's narration opens it."));
   parts.push(`CAMERA SHOT: ${SHOTS[shot][1]}` + (prevShot ? ` The previous scene was a ${SHOTS[prevShot][0].toLowerCase()} shot; ` +
     "this one must look clearly different — new camera angle, distance and framing, and new poses that match the action." : ""));
   parts.push(world
@@ -1865,41 +2067,144 @@ ${previously}`);
     : "STYLE LOCK: the camera shot changes only the framing (angle and distance). Keep the drawing style (line work, color " +
       "palette and shading) exactly as described in ART STYLE and shown in the style examples — no dramatic lighting, glow, blur " +
       "or extra detail. This locks how things are drawn, not what the places look like.");
+  // Always on, whatever the user's style text says: shine creeps in from detailed references and snowballs scene to scene.
+  parts.push("FINISH (always): matte, flat cel coloring like the style examples. No glossy or shiny surfaces, no specular " +
+    "highlights, no mirror-like wet or polished floors with reflections, no sparkles or glitter on glass, metal or cans, no " +
+    "rim light or glow. Broken glass is a few simple flat pale shapes with plain outlines. Rain, if any, is simple thin " +
+    "lines — the ground stays matte. If a character reference or an earlier scene is drawn in a shinier, wetter, more " +
+    "detailed or more realistic way, redraw it in this flat finish instead of copying that rendering.");
+  // Weapons and tools vanish between shots unless the prompt insists they stay in hand.
+  const ITEM = /\b(guns?|handguns?|pistols?|rifles?|shotguns?|revolvers?|(?:baseball )?bats?|crowbars?|shovels?|axes?|hatchets?|machetes?|knife|knives|swords?|spears?|pipes?|hammers?|wrench(?:es)?|batons?|clubs?|sticks?|poles?|broom(?: handle)?s?|flashlights?|torch(?:es)?|lanterns?|shields?)\b/gi;
+  const items = [...new Set(state.project.scenes.slice(0, i + 1)
+    .flatMap((s) => (s.script || "").match(ITEM) || []).map((w) => w.toLowerCase()))];
+  if (i > 0) parts.push("HELD ITEMS STAY (important): whatever each character was holding or carrying in the previous " +
+    "scene images — a gun, bat, shovel, crowbar, flashlight or anything else — is still in the SAME character's hand, " +
+    "drawn the same, in this image, even if this scene's narration doesn't mention it. It only changes when the story " +
+    "says they dropped it, put it away, lost it, gave it to someone or used it up. Nobody suddenly has empty hands, " +
+    "and nobody gains an item the story never gave them." +
+    (items.length ? ` Items in this story so far: ${items.join(", ")}.` : ""));
+  parts.push("ONLY WHO IS THERE: draw only the characters this scene's narration names and those still present from the " +
+    "previous scene. Do not add extra infected, zombies, creatures or bystanders that the story hasn't put here — the " +
+    "rules above that mention infected or zombies only describe how to draw them when they ARE in the scene. Someone is " +
+    "only a zombie or infected if the story says so: living people who turn hostile or violent (survivors, strangers, " +
+    "raiders) stay normal living humans and look exactly as they did in the previous scene.");
   parts.push("WHERE EVERYONE IS: keep every character where the story puts them. If the previous image showed something the " +
     "main character was watching (for example through a window or from a distance), the main character is still where they " +
-    "were watching from — not out there — unless the narration says they moved.");
+    "were watching from — not out there — unless the narration says they moved. The people who were in the room with them " +
+    "(coworkers, friends, anyone at the desks or table) stay in that room too: the people seen OUTSIDE — in the street, " +
+    "across the road, below the window — are different strangers with their own faces, hair and clothes, never copies of " +
+    "the people indoors, unless the narration names them out there.");
   parts.push("FOCUS: make the main subject of THIS SCENE's narration the center of attention (for example the event being noticed, " +
     "or the action happening). The main character does not have to be in the middle of the frame, and may be only partly " +
     "visible or not visible at all when the shot calls for it.");
+  parts.push("SCALE (important): infected, zombies and creatures that were once human are exactly as tall and as slim as " +
+    "the other characters in this image — the same height, build and body proportions as the series' own people — unless " +
+    "the story says they are giant. If a reference draws one as a realistic, muscular adult, that is only its design (head, " +
+    "skin, growths, torn clothes); shrink and slim its body to the series' body type so its head is level with the others' " +
+    "when standing, its arms and hands no bigger than theirs. Everyone keeps their normal size next to doors, shelves and " +
+    "cars. A scary or powerful moment is shown with the camera (closer, lower angle), never by enlarging anyone.");
+  parts.push("DISTANCE AND SCALE (important): people shrink with distance exactly like cars, trees and buildings around them, " +
+    "and always keep real-world proportions to them: a standing adult is about as tall as a car's roof, about a third of a " +
+    "car's length, and a little shorter than a doorway. Seen from an upper floor or a roof (looking down through a window, " +
+    "from a balcony), everyone in the street is FAR away: small figures, each one shorter than a car is wide, their faces " +
+    "only a few simple marks. Never enlarge distant people so their faces read — the series' big round heads are drawn " +
+    "small too. Only people right beside the camera are drawn big.");
   parts.push("NO LINEUPS (important): when two or more infected, zombies or other people appear, scatter them through the depth " +
-    "of the scene like a real moment, not a parade: one close to the camera (big in the frame), others in the middle distance " +
-    "and far away (small), at uneven gaps, some overlapping or half-hidden behind cars, walls or each other. They face and move " +
+    "of the scene like a real moment, not a parade: at street level, one close to the camera (big in the frame), others in " +
+    "the middle distance and far away (small); when the camera looks down from a height, they are all far away and small " +
+    "(see DISTANCE AND SCALE), spread across different spots instead. Uneven gaps, some overlapping or half-hidden behind cars, walls or each other. They face and move " +
     "in different directions and do different things (one shuffling toward the camera, one turned away, one bent over " +
     "something, one standing still). NEVER put them side by side at the same distance, evenly spaced across the frame, all " +
     "walking the same way — that is how the character sheet and some earlier images look, and it is a mistake: don't copy it.");
-  // Backpacks creep in from reference images and style examples. Allow one only when the story mentions it
-  // (in this scene, or earlier in this episode so a bag that was packed stays for continuity).
+  // Backpacks creep in from reference images and style examples. Who has one is decided by what the previous
+  // scene images actually show (scanned before generating), or by the story mentioning a bag.
   const BAG = /\b(back ?packs?|rucksacks?|knapsacks?|duffel|bags?)\b/i;
   const bagInStory = BAG.test(`${scenePrompt} ${state.project.scenes[i]?.script || ""}`) ||
     state.project.scenes.slice(0, i).some((s) => BAG.test(s.script || ""));
-  if (!bagInStory) parts.push("NO BAGS: nobody in this image wears or carries a backpack, bag or satchel — not the main " +
+  // The story putting bags down beats the previous images: they'd otherwise copy the bags straight back on.
+  const dropped = bagsPutDown(i);
+  const droppedWho = dropped ? dropped.who.map((c) => (c.name || "").toLowerCase().trim()) : [];
+  const seenBags = previousBags(i).filter((b) => !dropped ||
+    (droppedWho.length && !droppedWho.some((n) => n && (b.who.toLowerCase().includes(n) || n.includes(b.who.toLowerCase())))));
+  if (dropped) parts.push(`BAGS PUT DOWN (important): in ${sceneLabel(dropped.at)} the narration says “${dropped.sentence}”, ` +
+    `and nothing since says they picked them up again. ${droppedWho.length
+      ? `So ${dropped.who.map((c) => (c.name || "the main character").trim()).join(" and ")} wear NO backpack or bag now`
+      : "So nobody wears a backpack or bag now"} — even though earlier scene images show them with one. Draw their ` +
+    "backs and shoulders without straps. Their bags are only visible if we are in the place where they left them, set on the floor.");
+  if (seenBags.length) parts.push("BAGS (continuity): the previous scene images show these people with bags — keep " +
+    "exactly these bags on exactly these people whenever they appear here: " +
+    seenBags.map((b) => `${b.who} — ${b.bag}`).join("; ") + ". " +
+    (bagInStory ? "" : "Everyone else has NO backpack or bag (do not add bags from reference images or style examples)."));
+  else if (!bagInStory) parts.push("NO BAGS: nobody in this image wears or carries a backpack, bag or satchel — not the main " +
     "character, not anyone else — even if a reference image, style example or earlier image shows one. Remove it and " +
     "draw their back and shoulders without straps.");
+  const bagsAllowed = bagInStory || seenBags.length > 0;
   parts.push("COMPOSITION: exactly 16:9 widescreen (1672x941), not 3:2. Keep the important action inside the frame with a little margin.");
   // With a world mood, drop the "avoid" items that would forbid it (dramatic lighting, light sources, rain, detailed backgrounds).
   const avoid = (ART.avoid || "").split(",").map((s) => s.trim())
     .filter((s) => s && !(world && /dramatic lighting|glowing light|light rays|rain|detailed rendering|detailed textures/i.test(s))).join(", ");
-  const never = [avoid, bagInStory ? "" : "backpacks or bags on anyone", IG().no_text ? "any text, letters, captions, speech bubbles, logos or watermarks" : ""].filter(Boolean);
+  const never = [avoid, bagsAllowed ? "" : "backpacks or bags on anyone", IG().no_text ? "any text, letters, captions, speech bubbles, logos or watermarks" : ""].filter(Boolean);
   if (never.length) parts.push(`NEVER DRAW: ${never.join("; ")}.`);
   return parts.join("\n\n");
 }
 const sceneReferences = (i, promptText) => referencePlan(i, promptText).files;
 
 /* Start one generation and resolve with the new image path. */
-async function runImageJob(i, scenePrompt, onStage) {
+/* The previous two scene images (same ones used as continuity references). */
+function bagScanImages(i) {
+  return [sceneAt(i - 2), sceneAt(i - 1)].filter((sc) => sc && sc.image && !state.missing.has(sc.image)).map((sc) => sc.image);
+}
+/* Who wears a bag in those images, from scans already done (merged, one entry per person). */
+function previousBags(i) {
+  const out = [], seen = new Set();
+  for (const img of bagScanImages(i).reverse()) {        // most recent scene first
+    for (const b of ig.bagScans[img] || []) {
+      const k = b.who.toLowerCase();
+      if (!seen.has(k)) { seen.add(k); out.push(b); }
+    }
+  }
+  return out;
+}
+/* The latest sentence up to scene i that has people putting their bags down ("you and Maya put your bags down",
+   "she drops her backpack"), unless a later one has them picked up again ("you take your bags into the hall").
+   Returns { at, sentence, who } — who is the characters it names ("you" = main), empty when it names no one. */
+function bagsPutDown(i) {
+  const BAGW = /\b(back ?packs?|rucksacks?|knapsacks?|duffels?|bags?)\b/i;
+  const OFF = [/\b(down|aside|behind)\b/i, /\b(take|takes|took|taking|shrug\w*|slip\w*)\b(?:\s+\w+){0,3}\s+off\b/i,
+    /\b(drop\w*|leav\w*|left|stash\w*|set|sets|put|puts|lay|lays|laid|dump\w*)\b(?:\s+\w+){0,2}\s+(back ?packs?|rucksacks?|knapsacks?|duffels?|bags?)\b/i];
+  const ON = /\b(pick\w*|grab\w*|shoulder\w*|carr(?:y|ies|ied|ying)|bring\w*|brought|sling\w*|slung|take|takes|took|taking|wear\w*|put\w* on)\b/i;
+  let found = null;
+  state.project.scenes.slice(0, i + 1).forEach((sc, k) => {
+    for (const sentence of (sc.script || "").split(/(?<=[.!?])\s+|\n+/)) {
+      if (!BAGW.test(sentence)) continue;
+      if (OFF.some((r) => r.test(sentence))) {
+        const narrator = /\b(you|your|i|me|my|we|our)\b/i.test(sentence);
+        const who = usableCharacters().filter((c) => (c.main && narrator) || nameMentioned(sentence, c.name));
+        found = { at: k, sentence: sentence.trim(), who };
+      } else if (ON.test(sentence)) found = null;
+    }
+  });
+  return found;
+}
+/* Ask ChatGPT (via Codex) to look at the previous scene images for backpacks. Cached per image. */
+async function scanPreviousBags(i, onStage) {
+  const people = usableCharacters().map((c) => ({ name: c.name || "", description: c.description || "" }));
+  for (const img of bagScanImages(i)) {
+    if (ig.bagScans[img]) continue;
+    if (onStage) onStage({ stage: "Checking previous scene for backpacks…", progress: 0.02 });
+    try {
+      ig.bagScans[img] = (await api("/api/imagegen/bags", { image: img, people })).people || [];
+    } catch (e) {
+      console.warn("Backpack check failed:", e);   // fall back to the story-text rule for this image
+    }
+  }
+}
+
+async function runImageJob(i, scenePrompt, onStage, retry = 0) {
   await loadArtStyle();     // re-read the artstyle folder and rules.txt right before every image
   await loadEpisodeContext();
-  const job = await api("/api/imagegen/jobs", { prompt: fullImagePrompt(i, scenePrompt), landscape: true,   // always 16:9
+  await scanPreviousBags(i, onStage);
+  const job = await api("/api/imagegen/jobs", { prompt: fullImagePrompt(i, scenePrompt, retry), landscape: true,   // always 16:9
     references: sceneReferences(i, scenePrompt) });
   ig.job = job;
   try {
@@ -2025,7 +2330,7 @@ $("#imgGenerate").addEventListener("click", async () => {
   setImageBusy(true, "Starting…");
   markSceneGenerating(sc.id, true);
   try {
-    const path = await runImageJob(i, prompt);
+    const path = await runImageJob(i, prompt, undefined, ig.attempts.length);
     ig.attempts.push(path);
     const im = document.createElement("img");
     im.src = imgUrl(path); im.dataset.path = path; im.title = "Use this version";
@@ -2348,7 +2653,7 @@ function showSetup(problems) {
 
 /* ---------------------------------------------------------------- boot */
 async function boot() {
-  STATUS = await api("/api/status");
+  STATUS = await api("/api/status?refresh_voices=1");   // a page reload picks up voices made online since startup
   const h = $("#health");
   h.innerHTML = `<span class="pill ${STATUS.kokoro_error ? "bad" : "ok"}" title="${STATUS.kokoro_error || "Using your local Kokoro installation"}">${STATUS.kokoro_engine || "Kokoro"} ${STATUS.kokoro_error ? "· not ready" : `· ${STATUS.kokoro_voice_count ?? STATUS.voices.length} voices`}</span>
     ${[["cartesia", "Cartesia"], ["elevenlabs", "ElevenLabs"]].map(([k, label]) => STATUS[k]?.configured

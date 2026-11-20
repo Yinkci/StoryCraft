@@ -155,13 +155,13 @@ def chosen_model():
     return slug if slug and any(m["slug"] == slug for m in models()) else None
 
 
-def isolated_args(schema, output, references):
+def isolated_args(schema, output, references, image_generation=True):
     args = ["exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check",
             "--sandbox", "read-only", "--json", "--color", "never", "--output-schema", schema,
             "--output-last-message", output,
             "-c", 'approval_policy="never"', "-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
             "-c", "features.apply_patch_freeform=false", "-c", "features.shell_snapshot=false",
-            "-c", "features.apps=false", "-c", "features.image_generation=true",
+            "-c", "features.apps=false", "-c", f"features.image_generation={'true' if image_generation else 'false'}",
             "-c", "features.unbounded_connection_retries=false", "-c", 'web_search="disabled"',
             "-c", "project_doc_max_bytes=0"]
     for ref in references:
@@ -186,6 +186,66 @@ def _saved_image(thread, started):
              and f.is_file() and not f.is_symlink() and f.stat().st_mtime >= started - 5]
     files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
     return files[0] if files else None
+
+
+BAG_TIMEOUT = 150
+_bag_cache = {}
+_bag_lock = threading.Lock()
+
+
+def scan_bags(image, people=()):
+    """Look at one scene image and list who wears or carries a backpack/bag (no image is generated).
+    people: [{"name", "description"}] hints so the answer can use the story's names.
+    Returns {"people": [{"who", "bag"}]} — empty list = nobody has a bag. Cached per file + mtime."""
+    p = Path(image)
+    if not p.is_file():
+        return {"people": []}
+    key = (str(p), p.stat().st_mtime)
+    with _bag_lock:
+        if key in _bag_cache:
+            return _bag_cache[key]
+    st = status()
+    if not st["ready"]:
+        raise ImageError(st["message"])
+    work = Path(tempfile.mkdtemp(prefix="storycraft-bags-"))
+    try:
+        schema, output = work / "schema.json", work / "result.json"
+        schema.write_text(json.dumps({
+            "type": "object", "additionalProperties": False, "required": ["people"],
+            "properties": {"people": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["who", "bag"],
+                "properties": {"who": {"type": "string"}, "bag": {"type": "string"}}}}}}))
+        hints = "; ".join(f'"{h.get("name", "").strip()}"' + (f' ({h["description"].strip()})' if h.get("description") else "")
+                          for h in people if (h.get("name") or "").strip())
+        prompt = ("Look at the attached illustration. List every person in it who is wearing or carrying a backpack, "
+                  "rucksack, bag, satchel or duffel. For each, give 'who' (a short way to recognize them: their name if "
+                  "they match one of the named characters below, otherwise what they look like — e.g. 'old woman in a "
+                  "grey cardigan') and 'bag' (what the bag looks like and how it is worn, e.g. 'dark green backpack on "
+                  "both shoulders'). People without a bag are NOT listed. If nobody has one, return an empty list. "
+                  "Do not generate images, run commands, read or write files, or browse. Reply only with the JSON."
+                  + (f"\n\nNamed characters in this story: {hints}." if hints else ""))
+        proc = subprocess.run([st["codex"], *isolated_args(str(schema), str(output), [str(p)], image_generation=False)],
+                              input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=BAG_TIMEOUT, cwd=str(work), env=_env(), creationflags=NO_WINDOW)
+        if proc.returncode != 0:
+            text = proc.stdout + proc.stderr
+            if LIMIT.search(text):
+                raise ImageError("Your ChatGPT limit for Codex has been reached. Try again after it resets.")
+            raise ImageError("Codex could not check the previous image for backpacks.")
+        try:
+            reply = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ImageError("Codex gave no answer when checking the previous image for backpacks.")
+        found = [{"who": str(x.get("who", "")).strip()[:120], "bag": str(x.get("bag", "")).strip()[:160]}
+                 for x in reply.get("people", []) if isinstance(x, dict) and str(x.get("who", "")).strip()]
+        result = {"people": found}
+        with _bag_lock:
+            _bag_cache[key] = result
+        return result
+    except subprocess.TimeoutExpired:
+        raise ImageError("Checking the previous image for backpacks took too long.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def generate(prompt, landscape, references=(), cancelled=None, on_progress=None):

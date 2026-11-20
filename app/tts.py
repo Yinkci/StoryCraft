@@ -630,6 +630,10 @@ class Narrator:
         for i, sentence in enumerate(split_sentences(script)):
             if cancelled and cancelled():
                 raise Cancelled()
+            # Without closing punctuation the voice treats the sentence as unfinished and
+            # clips the last word ("Then it bit him"), so close it like a normal sentence.
+            if not re.search(r"[.!?…][\"'”’)\]]*$", sentence):
+                sentence = sentence.rstrip(",;:-– ") + "."
             audio, words, times, cached = self.sentence(sentence, voice, speed)
             fresh += 0 if cached else 1
             if i:

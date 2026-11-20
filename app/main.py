@@ -68,7 +68,7 @@ def index():
 
 
 @app.get("/api/status")
-def status():
+def status(refresh_voices: bool = False):
     voices = narrator.voices()
     defaults = json.loads(json.dumps(DEFAULT_SETTINGS))
     if voices and defaults["voice"]["voice"] not in {v["id"] for v in voices}:
@@ -78,7 +78,7 @@ def status():
     for name, client in (("cartesia", narrator.cartesia), ("elevenlabs", narrator.eleven)):
         clouds[name] = {"configured": bool(client), "error": None, "count": 0}
         if client:
-            listed = client.voices()
+            listed = client.voices(refresh=refresh_voices)   # refresh picks up voices made since startup
             clouds[name].update(error=client.error, count=len(listed))
             voices = voices + listed
     return {"kokoro_error": narrator.check(), "kokoro_engine": narrator.engine_label,
@@ -294,7 +294,10 @@ def job_status(job_id: str):
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
-    if job_id in jobs:
+    if job_id == "current":   # the page lost track of its job (e.g. after a reload)
+        if current["job"]:
+            current["job"].cancel()
+    elif job_id in jobs:
         jobs[job_id].cancel()
     return {"ok": True}
 
@@ -447,6 +450,18 @@ def imagegen_set_model(body: dict):
 def imagegen_status(force: bool = False):
     s = imagegen.status(force=force)
     return {k: s[k] for k in ("ready", "version", "message")}
+
+
+@app.post("/api/imagegen/bags")
+def imagegen_bags(body: dict):
+    """Who wears a backpack/bag in an earlier scene image (so the next image keeps them)."""
+    image = str(body.get("image") or "")
+    if not image or not Path(image).is_file():
+        return {"people": []}
+    try:
+        return imagegen.scan_bags(image, body.get("people") or [])
+    except imagegen.ImageError as e:
+        raise HTTPException(502, str(e))
 
 
 REF_GRID_DIR = WORKSPACE / "cache" / "refgrids"
