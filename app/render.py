@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -26,10 +27,15 @@ from .config import CONFIG, EXPORTS_DIR, WORKSPACE
 from .tts import SAMPLE_RATE, Cancelled
 from .captions import title_has_text, write_ass
 
-SEGMENT_VERSION = 3
+SEGMENT_VERSION = 5
 CANVAS_SCALE = 3                     # zoom/pan on a 3x canvas so movement is sub-pixel smooth
-MOTIONS = ["static", "zoom_in", "zoom_out", "pan_left", "pan_right", "random"]
+MOTIONS = ["auto", "random", "static", "zoom_in", "zoom_out", "push_in", "pan_left", "pan_right", "pan_up",
+           "pan_down", "drift", "shake"]
+MOVES = ["zoom_in", "zoom_out", "push_in", "pan_left", "pan_right", "pan_up", "pan_down", "drift"]   # calm moves
 INTENSITY = {"subtle": 0.07, "medium": 0.12, "strong": 0.18}
+# Camera speed limit: a move covers at most this much (zoom/pan amount) per second, so short shots get a
+# smaller move instead of the same move squeezed into less time (fast pans in short shots cause headaches).
+MAX_MOVE_PER_SEC = 0.012
 QUALITY = {"standard": ("medium", 21), "high": ("medium", 18), "max": ("slow", 16)}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -48,7 +54,7 @@ DEFAULT_SETTINGS = {
                   "outline_color": "#000000", "outline": 6, "shadow": 2, "bold": True,
                   "uppercase": False, "position": 26, "position_x": 50, "max_width": 84,
                   "words_per_caption": 5},
-    "imagegen": {"style": "", "no_text": True, "references": [], "continuity": True},
+    "imagegen": {"style": "", "no_text": True, "references": [], "continuity": True, "edit_prev": True},
     "story": {"continues_from": "",        # project file of the episode this one continues
               "world": "",                 # what the world looks like now (e.g. "a week into a zombie outbreak")
               "ruined": True},             # zombie stories: places look decayed; off = the outbreak just started
@@ -59,7 +65,7 @@ DEFAULT_SETTINGS = {
                   "opacity": 70, "outline": 2, "outline_color": "#000000", "shadow": 1, "bold": True,
                   "anchor": "br", "position_x": 96, "position_y": 96},
     "music": {"enabled": False, "file": "", "name": "", "volume": 15, "duck": True, "fade_out": 2.0},
-    "motion": {"default": "random", "intensity": "subtle", "fit": "contain"},
+    "motion": {"default": "auto", "intensity": "medium", "fit": "contain", "cuts": False},
     "transition": {"type": "cut", "duration": 0.4},
     "export": {"output_dir": str(EXPORTS_DIR), "filename": "", "resolution": "1080x1920",
                "fps": 30, "quality": "high"},
@@ -275,19 +281,50 @@ def build_timeline(project, narration):
 
 
 # ---- per-scene motion clips ------------------------------------------------------------------
+# Impact ACTIONS happening now ("slams into", "bites them", "an explosion rattles"), not mentions ("the crash").
+IMPACT = re.compile(r"\b(an explosion|explodes?|exploded|blasts? (through|open)|crashes|crashed|crashing|slams?|slammed|"
+                    r"smash(es|ed)|collides?|collided|bites?|bit|lunges?|lunged|shoves?|shoved|tackles?|tackled|"
+                    r"hits|punch(es|ed)|kicks? (in|open|down)|shatters?|shattered|bursts? (in|through|open)|"
+                    r"gunshots?|shoots|rams|rammed|crashes into|attacks? (you|him|her|them|maya|the \w+))\b", re.I)
+TENSION = re.compile(r"\b(stare\w*|staring|freez\w*|froze|realiz\w*|face|eyes|silen\w*|quiet|hold your breath|"
+                     r"footsteps?|stops?|listen\w*|creak\w*|whisper\w*|chime\w*|slowly|suddenly|gray|grey)\b", re.I)
+LOOK_DOWN = re.compile(r"\b(look\w* down|below|down at|from the window|street below|steeply)\b", re.I)
+LOOK_UP = re.compile(r"\b(look\w* up|above|overhead|ceiling|tower\w*|rooftops?)\b", re.I)
+
+
+def auto_motion(text, index, previous, rng):
+    """A camera move that fits the narration: a shake on impacts, a push-in on tense beats, a tilt when
+    looking down or up, a reveal on the opening shot, otherwise a varied calm move."""
+    if IMPACT.search(text) and previous != "shake":
+        return "shake"
+    if index == 0:
+        return "zoom_out"
+    if LOOK_DOWN.search(text) and previous != "pan_down":
+        return "pan_down"
+    if LOOK_UP.search(text) and previous != "pan_up":
+        return "pan_up"
+    if TENSION.search(text) and previous != "push_in":
+        return "push_in"
+    return rng.choice([m for m in MOVES if m not in (previous, "push_in")])
+
+
 def resolve_motions(project):
+    """Per scene: (move, picked automatically, variant 0..1 for its direction/focus)."""
     s = merged_settings(project)
     result, previous = [], None
     for i, scene in enumerate(project["scenes"]):
         motion = scene.get("motion") or "default"
         if motion == "default":
             motion = s["motion"]["default"]
-        random_pick = motion == "random"
-        if random_pick:
-            rng = random.Random(f"{scene.get('id')}-{i}")
-            options = [m for m in ("zoom_in", "zoom_out", "pan_left", "pan_right") if m != previous]
-            motion = rng.choice(options)
-        result.append((motion, random_pick))
+        rng = random.Random(f"{scene.get('id')}-{i}")
+        picked = motion in ("random", "auto")
+        if motion == "auto":
+            motion = auto_motion(scene.get("script") or "", i, previous, rng)
+        elif motion == "random":
+            motion = rng.choice([m for m in MOVES if m != previous])
+        elif motion not in MOTIONS:
+            motion = "zoom_in"
+        result.append((motion, picked, rng.random()))
         previous = motion
     return result
 
@@ -305,56 +342,77 @@ def _contain_box(size, cw, ch, scale=1.0):
     return (cw - bw) // 2, (ch - bh) // 2, bw, bh
 
 
-def segment_filter(motion, frames, width, height, fps, fit, intensity, size=None, allow_zoom_fallback=False):
-    """Returns (filter_graph, effective_motion)."""
-    cw, ch = width * CANVAS_SCALE, height * CANVAS_SCALE
-    r = INTENSITY.get(intensity, INTENSITY["subtle"])
+def _move(motion, r, m, frames, fps, variant):
+    """zoompan z/x/y expressions for a move. r = intensity, m = extra zoom margin for pans,
+    variant (0..1) picks direction/focus. Progress is eased (slow start, slow end) so moves feel filmed."""
     p = f"(on/{max(frames - 1, 1)})"
+    e = f"(0.5-0.5*cos(PI*{p}))"                       # eased 0 -> 1
     cx, cy = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+    rx, ry = "(iw-iw/zoom)", "(ih-ih/zoom)"
+    fx = 0.3 if variant < 0.5 else 0.7                 # push-in aims at the left or right third
+    fy = 0.4
+    if motion == "zoom_in":
+        return f"1+{r:.4f}*{e}", cx, cy
+    if motion == "zoom_out":
+        return f"1+{r * 1.3:.4f}*(1-{e})", cx, cy
+    if motion == "push_in":                            # in AND toward a third: reads as tension
+        return f"1+{r * 1.6:.4f}*{e}", f"{rx}*(0.5+({fx}-0.5)*{e})", f"{ry}*(0.5+({fy}-0.5)*{e})"
+    if motion == "pan_left":
+        return f"{1 + r + m:.4f}", f"{rx}*(1-{e})", cy
+    if motion == "pan_right":
+        return f"{1 + r + m:.4f}", f"{rx}*{e}", cy
+    if motion == "pan_up":
+        return f"{1 + r + m:.4f}", cx, f"{ry}*(1-{e})"
+    if motion == "pan_down":
+        return f"{1 + r + m:.4f}", cx, f"{ry}*{e}"
+    if motion == "drift":                              # diagonal glide with a slight push
+        x0, x1 = (0.15, 0.85) if variant < 0.5 else (0.85, 0.15)
+        return (f"{1 + r + m:.4f}+{r * 0.5:.4f}*{e}", f"{rx}*({x0}+({x1 - x0:.2f})*{e})", f"{ry}*(0.75-0.5*{e})")
+    if motion == "shake":                              # impact: punch-in and a jolt that settles, then a slow push
+        decay = f"exp(-on/{fps * 0.35:.3f})"
+        return (f"{1 + r + m:.4f}+{r * 0.5:.4f}*{e}+0.05*exp(-on/{fps * 0.15:.3f})",
+                f"{rx}*(0.5+0.4*sin(on*2.3)*{decay})", f"{ry}*(0.5+0.4*cos(on*2.9)*{decay})")
+    return "1", "0", "0"
+
+
+def segment_filter(motion, frames, width, height, fps, fit, intensity, size=None, allow_zoom_fallback=False,
+                   variant=0.5, crop=None):
+    """Returns (filter_graph, effective_motion). crop (x, y, w, h): use only that part of the picture
+    (a punch-in shot); it has the picture's shape, so it fills the frame like the whole picture would."""
+    cw, ch = width * CANVAS_SCALE, height * CANVAS_SCALE
+    head = f"[0:v]crop={crop[2]}:{crop[3]}:{crop[0]}:{crop[1]}," if crop else "[0:v]"
+    if crop:
+        size = (crop[2], crop[3])
+    full = INTENSITY.get(intensity, INTENSITY["subtle"])
+    r = min(full, MAX_MOVE_PER_SEC * frames / fps)
+    slow = r / full                       # short shot -> the pan margin shrinks with the move
+    if motion not in MOTIONS or motion in ("auto", "random"):
+        motion = "static"
     if fit == "contain":
         # The picture sits at a FIXED place on the black background (edges never move); the camera
-        # moves inside the picture. During a move a thin band at its edges is briefly out of view
-        # (zoom: up to r, pan: r + 1%); zoom-in starts and zoom-out ends on the whole picture.
+        # moves inside the picture, so a thin band at its edges is briefly out of view during a move.
         bx, by, bw, bh = _contain_box(size, width, height)
         sw, sh = bw * CANVAS_SCALE, bh * CANVAS_SCALE          # draw the moves on a 3x copy: sub-pixel smooth
-        if motion == "zoom_in":
-            z, x, y = f"1+{r}*{p}", cx, cy
-        elif motion == "zoom_out":
-            z, x, y = f"{1 + r}-{r}*{p}", cx, cy
-        elif motion == "pan_left":
-            z, x, y = f"{1 + r + 0.01}", f"(iw-iw/zoom)*(1-{p})", cy
-        elif motion == "pan_right":
-            z, x, y = f"{1 + r + 0.01}", f"(iw-iw/zoom)*{p}", cy
-        else:
-            motion, z, x, y = "static", "1", "0", "0"
-        return (f"[0:v]scale={sw}:{sh}:flags=lanczos,setsar=1,format=rgb24[c];"
+        z, x, y = _move(motion, r, 0.01 * slow, frames, fps, variant)
+        return (f"{head}scale={sw}:{sh}:flags=lanczos,setsar=1,format=rgb24[c];"
                 f"[c]zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={bw}x{bh}:fps={fps},"
                 f"pad={width}:{height}:{bx}:{by}:color=black,scale=out_range=tv,format=yuv420p[v]"), motion
-    canvas = (f"[0:v]scale={cw}:{ch}:force_original_aspect_ratio=increase:flags=lanczos,"
+    canvas = (f"{head}scale={cw}:{ch}:force_original_aspect_ratio=increase:flags=lanczos,"
               f"crop={cw}:{ch},setsar=1[c]")
-    if motion == "zoom_in":
-        z, x, y = f"1+{r}*{p}", cx, cy
-    elif motion == "zoom_out":
-        z, x, y = f"{1 + r}-{r}*{p}", cx, cy
-    elif motion == "pan_left":
-        z, x, y = f"{1 + r + 0.03}", f"(iw-iw/zoom)*(1-{p})", cy
-    elif motion == "pan_right":
-        z, x, y = f"{1 + r + 0.03}", f"(iw-iw/zoom)*{p}", cy
-    else:
-        z, x, y = "1", "0", "0"
+    z, x, y = _move(motion, r, 0.03 * slow, frames, fps, variant)
     return (f"{canvas};[c]zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={width}x{height}:fps={fps},"
             f"scale=out_range=tv,format=yuv420p[v]"), motion
 
 
 def render_segment(image, motion, frames, width, height, fps, fit, intensity, preview, job,
-                   allow_zoom_fallback=False):
+                   allow_zoom_fallback=False, variant=0.5, crop=None):
     """Render (or reuse) one scene clip. Returns (path, movement actually used)."""
     if not image:
         return render_blank(frames, width, height, fps, preview, job), "static"
     st = Path(image).stat()
     fit = _fit_mode(fit)
     graph, used = segment_filter(motion, frames, width, height, fps, fit, intensity,
-                                 image_size(image), allow_zoom_fallback)
+                                 image_size(image), allow_zoom_fallback, variant, crop)
     key = hashlib.sha1(json.dumps([SEGMENT_VERSION, str(image), st.st_mtime, st.st_size, graph,
                                    frames, preview]).encode())
     out = SEGMENT_DIR / f"{key.hexdigest()[:24]}.mp4"
@@ -371,6 +429,57 @@ def render_segment(image, motion, frames, width, height, fps, fit, intensity, pr
         tmp.replace(out)
     finally:
         tmp.unlink(missing_ok=True)
+    return out, used
+
+
+CROP_MOVES = ["zoom_in", "zoom_out"]
+SIDEWAYS = ("pan_left", "pan_right", "pan_up", "pan_down", "drift", "shake")
+
+
+def render_scene(image, motion, frames, width, height, fps, fit, intensity, preview, job, allow_zoom_fallback,
+                 variant, shots, extra_images=()):
+    """One scene clip. shots: frame lengths from cuts.plan — the first shot is the whole picture with the
+    scene's move. With extra_images (real extra camera angles of the same moment), the next shots show those
+    pictures; otherwise they are punch-in crops of the first picture. Each later shot gets a calm move of its
+    own, and the shots are joined with hard cuts."""
+    if not image or len(shots) < 2:
+        return render_segment(image, motion, frames, width, height, fps, fit, intensity, preview, job,
+                              allow_zoom_fallback, variant)
+    from . import cuts
+    boxes = None if extra_images else cuts.crops(image, image_size(image))
+    rng = random.Random(f"{image}-{frames}")
+    if motion in SIDEWAYS and not extra_images:     # punch-in crops only: keep those to zooms
+        motion = "zoom_in"
+    pieces, used, last = [], motion, motion
+    for k, n in enumerate(shots):
+        if k == 0:
+            clip, used = render_segment(image, motion, n, width, height, fps, fit, intensity, preview, job,
+                                        allow_zoom_fallback, variant)
+        elif extra_images:
+            # Real extra angles are full pictures: any calm move works, never the same move twice in a row.
+            move = rng.choice([m for m in MOVES if m != last])
+            last = move
+            clip, _ = render_segment(extra_images[(k - 1) % len(extra_images)], move, n, width, height, fps, fit,
+                                     intensity, preview, job, False, rng.random())
+        else:
+            move = rng.choice(CROP_MOVES)
+            clip, _ = render_segment(image, move, n, width, height, fps, fit, "subtle", preview, job,
+                                     False, rng.random(), boxes[(k - 1) % len(boxes)])
+        pieces.append(clip)
+    key = hashlib.sha1(json.dumps([SEGMENT_VERSION, "cuts", [str(p) for p in pieces]]).encode())
+    out = SEGMENT_DIR / f"{key.hexdigest()[:24]}.mp4"
+    if out.exists():
+        out.touch()
+        return out, used
+    listing = out.with_suffix(".txt")
+    listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in pieces), encoding="utf-8")
+    tmp = out.with_name(out.stem + ".part.mp4")
+    try:   # same encoder settings for every shot, so they join without re-encoding
+        run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(tmp)], job)
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+        listing.unlink(missing_ok=True)
     return out, used
 
 
@@ -497,13 +606,23 @@ def render(project, narrator, job, preview):
         for i, sc in enumerate(tl["scenes"]):
             if job.cancelled():
                 raise Cancelled()
-            motion, random_pick = motions[i]
+            motion, random_pick, variant = motions[i]
             job.update(f"Rendering scene {i + 1} of {n} ({motion.replace('_', ' ')})",
                        0.25 + 0.35 * i / n)
             frames = sc["frames"] + (d if i > 0 else 0)
-            clip, actual = render_segment(project["scenes"][i]["image"], motion, frames, width,
-                                          height, fps, s["motion"]["fit"], s["motion"]["intensity"],
-                                          preview, job, allow_zoom_fallback=random_pick)
+            shots = [frames]
+            # Real extra shots (other camera angles of the same moment) always play; punch-in crops only
+            # when that option is on and the scene has no real ones.
+            extra = [x.get("image") for x in (project["scenes"][i].get("shots") or [])
+                     if isinstance(x, dict) and x.get("image") and Path(x["image"]).is_file()]
+            if extra or (s["motion"].get("cuts") and motion != "static"):
+                from . import cuts
+                clip_start = sc["start"] - (d / fps if i > 0 else 0)
+                caps = [round((ev["start"] - clip_start) * fps) for ev in tl["events"] if ev["scene"] == i]
+                shots = cuts.plan(frames, fps, d if i > 0 else 0, caps, 1 + len(extra) if extra else None)
+            clip, actual = render_scene(project["scenes"][i]["image"], motion, frames, width,
+                                        height, fps, s["motion"]["fit"], s["motion"]["intensity"],
+                                        preview, job, random_pick, variant, shots, extra)
             clips.append(clip)
             used.append(actual)
 

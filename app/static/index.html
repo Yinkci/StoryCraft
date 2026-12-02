@@ -37,6 +37,13 @@
           </select>
           <span class="gen-label">missing</span>
         </span>
+        <span class="gen-group" title="Generate extra camera shots for every scene that has its main image (or only the ticked scenes), in story order. Scenes that already have enough shots are skipped.">
+          <button class="btn" id="btnGenShots">🎬 Add shots</button>
+          <select id="shotsPerScene" class="sm" aria-label="Extra shots per scene">
+            <option value="1" selected>1</option><option value="2">2</option>
+          </select>
+          <span class="gen-label">extra per scene</span>
+        </span>
         <button class="btn" id="btnAddEmpty">+ Empty scene</button>
       </div>
     </div>
@@ -154,6 +161,7 @@
         </div>
         <label class="toggle"><input type="checkbox" id="igNoText"> No text, captions or speech bubbles in images</label>
         <label class="toggle"><input type="checkbox" id="igUsePrev"> Continue from the previous scene (story so far + its image)</label>
+        <label class="toggle" title="Each scene is made by editing the previous scene's picture: same camera, background and people in the same spots; only what the scene's text says changes. Turn off for a brand-new picture every scene."><input type="checkbox" id="igEditPrev"> Edit the previous image (keep camera, places and people; change only what the scene says)</label>
         <p class="muted small">Images are always made in 16:9. In a 9:16 video they're shown whole with black bars, leaving room for a title.</p>
         <p class="muted small">Uses your ChatGPT plan through the Codex app (no API key). About a minute per image.</p>
       </details>
@@ -275,6 +283,10 @@
           <div class="field"><label>Strength</label>
             <select id="sIntensity"><option value="subtle">Subtle</option><option value="medium">Medium</option><option value="strong">Strong</option></select></div>
         </div>
+        <div class="field"><label class="toggle"><input type="checkbox" id="sCuts"> Punch-in cuts</label>
+          <p class="muted small">Scenes longer than 4.5 s get a second shot (9 s and longer a third): a tighter crop of the
+            busiest part of the same picture — people and props — with its own camera move. Cuts land where a new caption
+            starts. Free, no new images; crops are a little softer than the full picture.</p></div>
         <div class="field"><label>Fit mode</label>
           <select id="sFit">
             <option value="contain">Contain — whole image, black bars if needed</option>
@@ -393,6 +405,7 @@
 <div class="modal" id="imgModal" hidden>
   <div class="modal-card wide">
     <div class="modal-head"><h3 id="imgTitle">Scene image</h3><button class="icon-btn" data-close>✕</button></div>
+    <div class="shot-tabs" id="imgShotTabs"></div>
     <div class="img-grid">
       <div class="img-compare">
         <figure><figcaption>Current</figcaption><div class="img-frame" id="imgCurrent"></div></figure>
@@ -403,7 +416,7 @@
         <div class="field"><label>What to draw <span class="hint">starts from this scene's narration — edit freely</span></label>
           <textarea id="imgPrompt" rows="9" spellcheck="true"></textarea></div>
         <details class="img-full"><summary>Full prompt sent to ChatGPT</summary><pre id="imgFullPrompt"></pre></details>
-        <div class="field"><label>Camera shot <span class="hint">changes every scene so images don't repeat</span></label>
+        <div class="field"><label>Camera shot <span class="hint" id="imgShotHint">changes every scene so images don't repeat</span></label>
           <select id="imgShot"></select></div>
         <div class="field" id="imgCharsField"><label>Characters who can appear</label><div class="img-chars" id="imgChars"></div></div>
         <div class="img-refs-used" id="imgRefsUsed"></div>
@@ -415,6 +428,8 @@
       <span class="muted small" id="imgStatusLine"></span>
       <div class="spacer"></div>
       <button class="btn ghost" id="imgCancel" hidden>Stop</button>
+      <button class="btn" id="imgUpload" title="Use your own picture for this shot">📁 Upload image</button>
+      <input type="file" id="imgUploadInput" accept=".png,.jpg,.jpeg,.webp" hidden>
       <button class="btn" id="imgGenerate">🎨 Generate</button>
       <button class="btn primary" id="imgUse" disabled>Use this image</button>
     </div>
@@ -441,15 +456,25 @@
       <span class="handle" title="Drag to reorder">⋮⋮</span>
       <span class="num"></span>
     </div>
+    <div class="thumb-col">
     <div class="thumb" title="Click or drop an image to replace">
       <img alt="">
       <div class="thumb-empty">Drop image<br>or click</div>
       <div class="thumb-missing">⚠ Image missing<br><u>Locate…</u></div>
       <button class="thumb-remove" title="Remove image (keeps the narration)">✕</button>
     </div>
+    <div class="shot-strip" hidden></div>
+    </div>
     <div class="scene-body">
       <div class="scene-meta"><span class="filename"></span><span class="stats muted"></span></div>
       <textarea class="script" rows="4" placeholder="Narration for this scene. It is spoken by Kokoro and used for the subtitles."></textarea>
+      <details class="scene-notes">
+        <summary>Visual &amp; characters <span class="muted">· not narrated · </span><span class="notes-preview muted"></span></summary>
+        <label class="note-field"><span>Visual</span>
+          <textarea class="visual" rows="2" placeholder="What the main image shows (used when generating shot 1, never spoken)"></textarea></label>
+        <label class="note-field"><span>Characters</span>
+          <input class="chars" placeholder="Who is in the picture, e.g. MOB, Maya, old lady"></label>
+      </details>
       <div class="scene-controls">
         <button class="btn sm act-play" title="Hear this scene's narration">▶ Narration</button>
         <button class="btn sm act-image" title="Generate this scene's image with ChatGPT">🎨 Image</button>

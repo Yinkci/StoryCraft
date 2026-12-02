@@ -632,9 +632,16 @@ class Narrator:
                 raise Cancelled()
             # Without closing punctuation the voice treats the sentence as unfinished and
             # clips the last word ("Then it bit him"), so close it like a normal sentence.
+            # The period is only for the voice: the caption keeps the user's own ending.
+            added = None
             if not re.search(r"[.!?…][\"'”’)\]]*$", sentence):
+                trimmed = sentence.rstrip()
+                added = trimmed[len(trimmed.rstrip(",;:-– ")):].strip()   # e.g. "," or "" — what the user wrote
                 sentence = sentence.rstrip(",;:-– ") + "."
             audio, words, times, cached = self.sentence(sentence, voice, speed)
+            if added is not None and words and words[-1].endswith("."):
+                words = list(words)
+                words[-1] = words[-1][:-1] + added
             fresh += 0 if cached else 1
             if i:
                 gap = np.zeros(int(sentence_gap * SAMPLE_RATE), dtype=np.float32)

@@ -459,7 +459,19 @@ def imagegen_bags(body: dict):
     if not image or not Path(image).is_file():
         return {"people": []}
     try:
-        return imagegen.scan_bags(image, body.get("people") or [])
+        return imagegen.scan_bags(image, body.get("people") or [], str(body.get("context") or ""))
+    except imagegen.ImageError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/imagegen/look")
+def imagegen_look(body: dict):
+    """How a character looks, read from their sheet once (skin color, face, clothes) — written into prompts."""
+    image = str(body.get("image") or "")
+    if not image or not Path(image).is_file():
+        return {"look": ""}
+    try:
+        return imagegen.describe_sheet(image, str(body.get("name") or ""), bool(body.get("group")))
     except imagegen.ImageError as e:
         raise HTTPException(502, str(e))
 

@@ -189,21 +189,326 @@ def _saved_image(thread, started):
 
 
 BAG_TIMEOUT = 150
-_bag_cache = {}
 _bag_lock = threading.Lock()
+# Scan results survive restarts (each scan is a ChatGPT call): key = file|mtime|context.
+_SCAN_FILE = Path(__file__).resolve().parent.parent / "workspace" / "cache" / "scans.json"
+try:
+    _bag_cache = json.loads(_SCAN_FILE.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    _bag_cache = {}
 
 
-def scan_bags(image, people=()):
+def _save_scans():
+    try:
+        _SCAN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _SCAN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_bag_cache), encoding="utf-8")
+        tmp.replace(_SCAN_FILE)
+    except OSError:
+        pass
+
+
+FOCUS_DIR = Path(__file__).resolve().parent.parent / "workspace" / "cache" / "focus"
+
+
+def _focus_crop(image, box):
+    """Cut the main character out of a scene image (with a margin), so a new shot can see how they look
+    without the old room behind them. Returns the crop's path, or "" when the box is unusable."""
+    try:
+        x0, y0, x1, y1 = (float(box[k]) for k in ("x0", "y0", "x1", "y1"))
+    except (TypeError, KeyError, ValueError):
+        return ""
+    x0, x1 = sorted((min(max(x0, 0.0), 1.0), min(max(x1, 0.0), 1.0)))
+    y0, y1 = sorted((min(max(y0, 0.0), 1.0), min(max(y1, 0.0), 1.0)))
+    if x1 - x0 < 0.04 or y1 - y0 < 0.06 or (x1 - x0) * (y1 - y0) > 0.6:
+        return ""
+    mx, my = (x1 - x0) * 0.12, (y1 - y0) * 0.08
+    x0, x1, y0, y1 = max(0.0, x0 - mx), min(1.0, x1 + mx), max(0.0, y0 - my), min(1.0, y1 + my)
+    FOCUS_DIR.mkdir(parents=True, exist_ok=True)
+    tag = hashlib.sha1(f"{image}|{image.stat().st_mtime}|{x0:.3f}{y0:.3f}{x1:.3f}{y1:.3f}".encode()).hexdigest()[:16]
+    out = FOCUS_DIR / f"focus_{tag}.png"
+    if not out.is_file():
+        vf = f"crop=trunc(iw*{x1 - x0:.4f}):trunc(ih*{y1 - y0:.4f}):trunc(iw*{x0:.4f}):trunc(ih*{y0:.4f})"
+        r = subprocess.run([CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(image), "-vf", vf, "-frames:v", "1", str(out)],
+                           capture_output=True, text=True, creationflags=NO_WINDOW)
+        if r.returncode != 0 or not out.is_file():
+            return ""
+    return str(out)
+
+
+SKIN_BOX_HELP = (" Also fill 'skin_box' with a small box (fractions 0-1 of the image width/height: x0, y0, x1, y1) "
+                 "lying completely on BARE FACE SKIN of the largest drawing of the character — a cheek or forehead "
+                 "area, with no outline, eye, mouth, hair, blush or shadow inside it. If no skin is visible, give a "
+                 "box of zeros.")
+
+
+def _skin_hex(image, box):
+    """Average color of a skin patch of a sheet (center half of the box, to stay off outlines) -> '#rrggbb' or ''."""
+    try:
+        x0, y0, x1, y1 = (float(box[k]) for k in ("x0", "y0", "x1", "y1"))
+    except (TypeError, KeyError, ValueError):
+        return ""
+    x0, x1 = sorted((min(max(x0, 0.0), 1.0), min(max(x1, 0.0), 1.0)))
+    y0, y1 = sorted((min(max(y0, 0.0), 1.0), min(max(y1, 0.0), 1.0)))
+    if x1 - x0 < 0.004 or y1 - y0 < 0.004 or (x1 - x0) * (y1 - y0) > 0.05:
+        return ""
+    cx, cy, w, h = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
+    vf = (f"crop=max(1\\,trunc(iw*{w:.4f})):max(1\\,trunc(ih*{h:.4f})):trunc(iw*{cx - w / 2:.4f}):trunc(ih*{cy - h / 2:.4f}),"
+          "scale=1:1:flags=area")
+    r = subprocess.run([CONFIG["ffmpeg"], "-v", "error", "-i", str(image), "-vf", vf, "-frames:v", "1", "-f", "rawvideo",
+                        "-pix_fmt", "rgb24", "-"], capture_output=True, creationflags=NO_WINDOW)
+    if r.returncode != 0 or len(r.stdout) < 3:
+        return ""
+    rr, gg, bb = r.stdout[:3]
+    if max(rr, gg, bb) < 60:          # landed on an outline or hair
+        return ""
+    return f"#{rr:02x}{gg:02x}{bb:02x}"
+
+
+def _skin_words(hexcode):
+    """Plain words for a measured skin color, so 'pale cream' is never drawn as peach or tan."""
+    import colorsys
+    rr, gg, bb = (int(hexcode[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    h, l, s = colorsys.rgb_to_hls(rr, gg, bb)
+    sat = (max(rr, gg, bb) - min(rr, gg, bb))
+    if sat < 0.06 and l > 0.9:
+        words = "pure white, like paper"
+    elif sat < 0.06:
+        words = "grey"
+    elif l > 0.88:
+        words = "very pale cream with only a faint pink tint — almost white"
+    elif l > 0.8:
+        words = "pale cream-pink"
+    elif l > 0.65:
+        words = "light warm beige"
+    else:
+        words = "medium to dark"
+    warn = " — NOT peach, NOT tan, NOT orange or salmon, never warmer or darker than this" if l > 0.8 and sat >= 0.06 else ""
+    return f"SKIN COLOR measured from the sheet: exactly {hexcode.upper()} ({words}){warn}."
+
+
+GROUP_LOOK_PROMPT = (
+    "The attached image is a reference sheet for a GROUP of people{name}: many different individuals who share the "
+    "same design and outfit (for example every student of one school in its uniform). Fill 'look' with 3 to 5 plain "
+    "sentences telling an artist what EVERY member of this group must share, facts only: their age (e.g. 'high-school "
+    "students, about 15 to 17 years old'); SKIN COLOR (exact and literal — compare it with white paper; never say peach "
+    "or tan unless the skin is clearly orange or brown); face design (eye style and size, nose or "
+    "none) and how expressions are drawn; the outfit in full detail, separately for each variant the sheet shows (e.g. "
+    "boys: …; girls: …) with exact colors, badges, socks, shoes and optional pieces like a vest; then what VARIES "
+    "between members (hair styles and colors, glasses, hair clips, build). Do not describe one fixed expression. No "
+    "art-style words, no story. Do not generate images, run commands, read or write files, or browse. Reply only "
+    "with the JSON.")
+
+
+def describe_sheet(image, name="", group=False):
+    """Read a character sheet once and write down exactly how the character looks (skin color first), so prompts
+    can say it in words — with several sheets attached, ChatGPT otherwise mixes their skin colors and faces.
+    Returns {"look": "..."}; cached per file + mtime in the same scan cache."""
+    p = Path(image)
+    if not p.is_file():
+        return {"look": ""}
+    key = f"look4{'g' if group else ''}|{p}|{p.stat().st_mtime}"   # look4: + skin color measured from the pixels
+    with _bag_lock:
+        if key in _bag_cache:
+            return _bag_cache[key]
+    st = status()
+    if not st["ready"]:
+        raise ImageError(st["message"])
+    work = Path(tempfile.mkdtemp(prefix="storycraft-look-"))
+    try:
+        schema, output = work / "schema.json", work / "result.json"
+        box = {"type": "object", "additionalProperties": False, "required": ["x0", "y0", "x1", "y1"],
+               "properties": {k: {"type": "number"} for k in ("x0", "y0", "x1", "y1")}}
+        schema.write_text(json.dumps({"type": "object", "additionalProperties": False, "required": ["look", "skin_box"],
+                                      "properties": {"look": {"type": "string"}, "skin_box": box}}))
+        prompt = GROUP_LOOK_PROMPT.format(name=f' called "{name}"' if name else "") if group else (
+                  "The attached image is the character reference sheet" + (f' of "{name}"' if name else "") + ". "
+                  "Fill 'look' with 2 to 4 plain sentences telling an artist exactly how to draw this character, facts "
+                  "only, in this order: AGE first — the age this character is meant to be, judged from their clothes, "
+                  "uniform and role (e.g. 'a high-school student, about 16 years old', 'an adult man in his 30s'), "
+                  "never 'a child' unless they clearly are one; SKIN COLOR (be exact and literal — compare it with white "
+                  "paper: most characters in this series have very pale skin; e.g. 'pure white skin like paper', 'very pale "
+                  "cream skin, almost white', 'pale grey skin with dark veins'; never say peach or tan unless the skin is "
+                  "clearly orange or brown); face DESIGN only — eye style and size (e.g. 'two small "
+                  "black oval eyes, no highlights'), nose or no nose — and how the sheet's expression drawings show "
+                  "feelings (e.g. 'expressions use simple short eyebrow lines and small mouth shapes'). Do NOT describe "
+                  "one fixed expression (no 'smiling', 'neutral face', 'no eyebrows'): the expression changes every "
+                  "scene. Then head shape; hair (color, style); clothes with colors and "
+                  "details (badges, logos, pockets, rolled sleeves); accessories (hat, watch, radio, holster, glasses); "
+                  "body build and height for someone of that age (the series draws everyone with big round heads — "
+                  "that is the style, not a sign of being small or young, so don't call them short or childlike for "
+                  "it). No art-style words, no story. Do not generate images, run commands, read or "
+                  "write files, or browse. Reply only with the JSON.")
+        prompt += SKIN_BOX_HELP
+        proc = subprocess.run([st["codex"], *isolated_args(str(schema), str(output), [str(p)], image_generation=False)],
+                              input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=BAG_TIMEOUT, cwd=str(work), env=_env(), creationflags=NO_WINDOW)
+        if proc.returncode != 0:
+            if LIMIT.search(proc.stdout + proc.stderr):
+                raise ImageError("Your ChatGPT limit for Codex has been reached. Try again after it resets.")
+            raise ImageError("Codex could not read the character sheet.")
+        try:
+            reply = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ImageError("Codex gave no answer when reading the character sheet.")
+        look = str(reply.get("look") or "").strip()[:900]
+        skin = _skin_hex(p, reply.get("skin_box"))
+        if skin:
+            look = f"{_skin_words(skin)} {look}"
+        result = {"look": look, "skin": skin}
+        with _bag_lock:
+            _bag_cache[key] = result
+            _save_scans()
+        return result
+    except subprocess.TimeoutExpired:
+        raise ImageError("Reading the character sheet took too long.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _read_rgb(path):
+    """Decode an image to an (h, w, 3) uint8 array with ffmpeg."""
+    import numpy as np
+    probe = subprocess.run([CONFIG["ffmpeg"], "-hide_banner", "-i", str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", probe.stderr)
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    r = subprocess.run([CONFIG["ffmpeg"], "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "rawvideo",
+                        "-pix_fmt", "rgb24", "-"], capture_output=True, creationflags=NO_WINDOW)
+    if r.returncode != 0 or len(r.stdout) < w * h * 3:
+        return None
+    return np.frombuffer(r.stdout[:w * h * 3], dtype=np.uint8).reshape(h, w, 3).copy()
+
+
+def _write_png(arr, path):
+    h, w = arr.shape[:2]
+    r = subprocess.run([CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+                        "-i", "-", "-frames:v", "1", str(path)], input=arr.tobytes(), capture_output=True,
+                       creationflags=NO_WINDOW)
+    return r.returncode == 0 and Path(path).is_file()
+
+
+def _box_px(box, w, h, grow=0.0):
+    try:
+        x0, y0, x1, y1 = (float(box[k]) for k in ("x0", "y0", "x1", "y1"))
+    except (TypeError, KeyError, ValueError):
+        return None
+    x0, x1 = sorted((x0, x1))
+    y0, y1 = sorted((y0, y1))
+    gx, gy = (x1 - x0) * grow, (y1 - y0) * grow
+    x0, x1 = max(0.0, x0 - gx), min(1.0, x1 + gx)
+    y0, y1 = max(0.0, y0 - gy), min(1.0, y1 + gy)
+    X0, X1, Y0, Y1 = int(x0 * w), int(x1 * w), int(y0 * h), int(y1 * h)
+    if X1 - X0 < 2 or Y1 - Y0 < 2:
+        return None
+    return X0, Y0, X1, Y1
+
+
+def fix_skin(image, people, cancelled=None):
+    """Make every character's skin in a generated image the color of their character sheet.
+    people: [{"name": "FRIEND_MIA", "hex": "#f0d9d2"}, …] — an entry named "*" is the color for unnamed people
+    (e.g. the students sheet). ChatGPT finds each person's face skin and body; the skin pixels inside each body are
+    then re-colored (shading kept) from the color it drew to the sheet's measured color. Returns the new image path,
+    or the original path when nothing needed changing."""
+    import numpy as np
+    targets = {}
+    for p in people or []:
+        hx = str(p.get("hex") or "")
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", hx):
+            targets[str(p.get("name") or "").strip().upper()] = np.array([int(hx[i:i + 2], 16) for i in (1, 3, 5)], float)
+    src = Path(image)
+    if not targets or not src.is_file():
+        return str(src)
+    st = status()
+    if not st["ready"]:
+        return str(src)
+    named = [n for n in targets if n != "*"]
+    work = Path(tempfile.mkdtemp(prefix="storycraft-skin-"))
+    try:
+        schema, output = work / "schema.json", work / "result.json"
+        box = {"type": "object", "additionalProperties": False, "required": ["x0", "y0", "x1", "y1"],
+               "properties": {k: {"type": "number"} for k in ("x0", "y0", "x1", "y1")}}
+        schema.write_text(json.dumps({"type": "object", "additionalProperties": False, "required": ["people"],
+                                      "properties": {"people": {"type": "array", "items": {
+                                          "type": "object", "additionalProperties": False,
+                                          "required": ["who", "skin_box", "body_box"],
+                                          "properties": {"who": {"type": "string"}, "skin_box": box, "body_box": box}}}}}))
+        prompt = ("Look at the attached image (no image is generated). For EACH visible person whose face or skin can be "
+                  "seen (up to 25, biggest first), give: 'who' — one of these names if it is clearly that character: "
+                  f"{', '.join(named) or '(none)'}; otherwise 'other' (an unnamed person) or 'infected' (a zombie or "
+                  "infected person); 'skin_box' — a small box lying completely on bare FACE skin (cheek or forehead), "
+                  "with no outline, eye, mouth, hair or blush inside; 'body_box' — a box around the whole person. "
+                  "Boxes are fractions 0-1 of the image width/height (x0, y0, x1, y1). Do not generate images, run "
+                  "commands, read or write files, or browse. Reply only with the JSON.")
+        proc = subprocess.run([st["codex"], *isolated_args(str(schema), str(output), [str(src)], image_generation=False)],
+                              input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=BAG_TIMEOUT, cwd=str(work), env=_env(), creationflags=NO_WINDOW)
+        if proc.returncode != 0 or (cancelled and cancelled()):
+            return str(src)
+        try:
+            found = json.loads(output.read_text(encoding="utf-8")).get("people") or []
+        except (OSError, ValueError):
+            return str(src)
+        img = _read_rgb(src)
+        if img is None:
+            return str(src)
+        h, w = img.shape[:2]
+        out = img.astype(float)
+        changed = False
+        for person in found:
+            who = str(person.get("who") or "").strip().upper()
+            if who == "INFECTED":
+                continue
+            target = targets.get(who) if who in targets else targets.get("*")
+            sb, bb = _box_px(person.get("skin_box"), w, h), _box_px(person.get("body_box"), w, h, grow=0.04)
+            if target is None or not sb or not bb:
+                continue
+            patch_px = img[sb[1]:sb[3], sb[0]:sb[2]].reshape(-1, 3).astype(float)
+            drawn = np.median(patch_px, axis=0)
+            if drawn.max() < 90 or np.abs(drawn - target).max() < 5:      # landed on a line/hair, or already right
+                continue
+            X0, Y0, X1, Y1 = bb
+            region = img[Y0:Y1, X0:X1].astype(float)
+            # Skin pixels = the flat skin tone it drew (cel coloring): full weight within 10 of it, none beyond 24 —
+            # the beige uniform shirt is ~45 away, so it is left alone.
+            dist = np.sqrt(((region - drawn) ** 2).sum(axis=2))
+            wgt = np.clip(1.0 - (dist - 10.0) / 14.0, 0, 1)
+            if wgt.sum() < 20:
+                continue
+            fixed = np.clip(region * (target / np.maximum(drawn, 1.0)), 0, 255)
+            out[Y0:Y1, X0:X1] = region * (1 - wgt[..., None]) + fixed * wgt[..., None]
+            changed = True
+        if not changed:
+            return str(src)
+        result = np.clip(out + 0.5, 0, 255).astype(np.uint8)
+        tmp = work / "fixed.png"
+        if not _write_png(result, tmp):
+            return str(src)
+        data = tmp.read_bytes()
+        target_path = MEDIA_DIR / f"gen_{hashlib.sha1(data).hexdigest()[:16]}.png"
+        if not target_path.exists():
+            target_path.write_bytes(data)
+        return str(target_path)
+    except subprocess.TimeoutExpired:
+        return str(src)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def scan_bags(image, people=(), context=""):
     """Look at one scene image and list who wears or carries a backpack/bag (no image is generated).
     people: [{"name", "description"}] hints so the answer can use the story's names.
     Returns {"people": [{"who", "bag"}]} — empty list = nobody has a bag. Cached per file + mtime."""
     p = Path(image)
     if not p.is_file():
         return {"people": []}
-    key = (str(p), p.stat().st_mtime)
+    key = f"{p}|{p.stat().st_mtime}|{(context or '')[:400]}"
     with _bag_lock:
-        if key in _bag_cache:
-            return _bag_cache[key]
+        hit = _bag_cache.get(key)
+        if hit and (not hit.get("focus_crop") or Path(hit["focus_crop"]).is_file()):
+            return hit
     st = status()
     if not st["ready"]:
         raise ImageError(st["message"])
@@ -211,19 +516,36 @@ def scan_bags(image, people=()):
     try:
         schema, output = work / "schema.json", work / "result.json"
         schema.write_text(json.dumps({
-            "type": "object", "additionalProperties": False, "required": ["people"],
+            "type": "object", "additionalProperties": False, "required": ["people", "layout", "focus_box"],
             "properties": {"people": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False, "required": ["who", "bag"],
-                "properties": {"who": {"type": "string"}, "bag": {"type": "string"}}}}}}))
+                "properties": {"who": {"type": "string"}, "bag": {"type": "string"}}}},
+                "layout": {"type": "string"},
+                "focus_box": {"type": "object", "additionalProperties": False, "required": ["x0", "y0", "x1", "y1"],
+                              "properties": {k: {"type": "number"} for k in ("x0", "y0", "x1", "y1")}}}}))
         hints = "; ".join(f'"{h.get("name", "").strip()}"' + (f' ({h["description"].strip()})' if h.get("description") else "")
                           for h in people if (h.get("name") or "").strip())
         prompt = ("Look at the attached illustration. List every person in it who is wearing or carrying a backpack, "
                   "rucksack, bag, satchel or duffel. For each, give 'who' (a short way to recognize them: their name if "
                   "they match one of the named characters below, otherwise what they look like — e.g. 'old woman in a "
                   "grey cardigan') and 'bag' (what the bag looks like and how it is worn, e.g. 'dark green backpack on "
-                  "both shoulders'). People without a bag are NOT listed. If nobody has one, return an empty list. "
+                  "both shoulders'). People without a bag are NOT listed. If nobody has one, return an empty list.\n\n"
+                  "Also fill 'layout': 3 to 6 plain sentences describing the SPACE so another artist can draw a new shot "
+                  "of the same place without changing it. Say: where the camera stands and which way it looks (e.g. "
+                  "'from the back of the classroom, looking toward the whiteboard at the front'); where the windows, "
+                  "doors and the main wall or board are relative to that view (left, right, ahead, behind the camera); "
+                  "which way the furniture faces (e.g. 'rows of desks all face the whiteboard'); and for each named "
+                  "character and each clearly visible person, where they are and which way they face, both in the room "
+                  "and relative to the camera (e.g. 'the boy in the green beanie sits at the front-left desk by the "
+                  "window, facing the whiteboard, his back to the camera, the window on his left'). Facts only, no style.\n\n"
+                  "Also fill 'focus_box': the box around the MAIN CHARACTER (the story's 'you' / narrator, described in "
+                  "the scene text below; otherwise the person the picture is about), from the top of their head or hat "
+                  "down to their waist, as fractions of the image width and height (x0,y0 = top-left, x1,y1 = "
+                  "bottom-right, each between 0 and 1). "
                   "Do not generate images, run commands, read or write files, or browse. Reply only with the JSON."
-                  + (f"\n\nNamed characters in this story: {hints}." if hints else ""))
+                  + (f"\n\nNamed characters in this story: {hints}." if hints else "")
+                  + (f"\n\nWhat this scene shows (for knowing who the main character is): {context.strip()[:900]}"
+                     if (context or "").strip() else ""))
         proc = subprocess.run([st["codex"], *isolated_args(str(schema), str(output), [str(p)], image_generation=False)],
                               input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=BAG_TIMEOUT, cwd=str(work), env=_env(), creationflags=NO_WINDOW)
@@ -238,9 +560,11 @@ def scan_bags(image, people=()):
             raise ImageError("Codex gave no answer when checking the previous image for backpacks.")
         found = [{"who": str(x.get("who", "")).strip()[:120], "bag": str(x.get("bag", "")).strip()[:160]}
                  for x in reply.get("people", []) if isinstance(x, dict) and str(x.get("who", "")).strip()]
-        result = {"people": found}
+        result = {"people": found, "layout": str(reply.get("layout") or "").strip()[:1200],
+                  "focus_crop": _focus_crop(p, reply.get("focus_box"))}
         with _bag_lock:
             _bag_cache[key] = result
+            _save_scans()
         return result
     except subprocess.TimeoutExpired:
         raise ImageError("Checking the previous image for backpacks took too long.")
